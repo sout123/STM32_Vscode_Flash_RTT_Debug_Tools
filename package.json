@@ -1,0 +1,95 @@
+{
+  "name": "stm32-flash-no-debug",
+  "displayName": "STM32 Flash No Debug",
+  "description": "Flash STM32 firmware with STM32_Programmer_CLI from VS Code without starting a debug session.",
+  "version": "0.0.5",
+  "publisher": "local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished",
+    "onCommand:stm32FlashNoDebug.flashDebug",
+    "onCommand:stm32FlashNoDebug.flashRelease",
+    "onCommand:stm32FlashNoDebug.flashSelected",
+    "onCommand:stm32FlashNoDebug.selectVariant"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "stm32FlashNoDebug.flashDebug",
+        "category": "STM32",
+        "title": "STM32: Flash (Debug)"
+      },
+      {
+        "command": "stm32FlashNoDebug.flashRelease",
+        "category": "STM32",
+        "title": "STM32: Flash (Release)"
+      },
+      {
+        "command": "stm32FlashNoDebug.flashSelected",
+        "category": "STM32",
+        "title": "STM32: Flash (Selected Variant)"
+      },
+      {
+        "command": "stm32FlashNoDebug.selectVariant",
+        "category": "STM32",
+        "title": "STM32: Select Flash Variant"
+      }
+    ],
+    "configuration": {
+      "title": "STM32 Flash No Debug",
+      "properties": {
+        "stm32FlashNoDebug.cliPath": {
+          "type": "string",
+          "default": "C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe",
+          "description": "Full path to STM32_Programmer_CLI.exe."
+        },
+        "stm32FlashNoDebug.firmwarePath": {
+          "type": "string",
+          "default": "",
+          "description": "Firmware file path. Supports variables: ${workspaceFolder}, ${workspaceFolderBasename}. Leave empty to auto-detect."
+        },
+        "stm32FlashNoDebug.connectArgs": {
+          "type": "string",
+          "default": "port=SWD",
+          "description": "Argument passed to '-c', for example: port=SWD sn=55FF...."
+        },
+        "stm32FlashNoDebug.extraArgs": {
+          "type": "string",
+          "default": "-v -rst",
+          "description": "Extra CLI args appended after write options."
+        },
+        "stm32FlashNoDebug.codePage": {
+          "type": "string",
+          "default": "437",
+          "description": "Code page set by 'chcp' before flashing, e.g. 437 for proper progress bar on many setups."
+        },
+        "stm32FlashNoDebug.binAddress": {
+          "type": "string",
+          "default": "0x08000000",
+          "description": "Download address used when firmware is a .bin file."
+        },
+        "stm32FlashNoDebug.preferHex": {
+          "type": "boolean",
+          "default": false,
+          "description": "When auto-detecting, prefer .hex over .elf/.bin."
+        },
+        "stm32FlashNoDebug.selectedVariant": {
+          "type": "string",
+          "default": "debug",
+          "enum": [
+            "debug",
+            "release"
+          ],
+          "description": "Default variant used by the status bar flash button."
+        }
+      }
+    }
+  }
+}
