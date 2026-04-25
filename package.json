@@ -1,7 +1,7 @@
 {
   "name": "stm32-flash-no-debug",
   "displayName": "STM32 Flash No Debug",
-  "description": "Flash STM32 firmware with STM32_Programmer_CLI from VS Code without starting a debug session.",
+  "description": "Flash STM32 firmware and auto-generate Cortex-Debug launch configs from .ioc in VS Code.",
   "version": "0.0.5",
   "publisher": "local",
   "license": "MIT",
@@ -9,14 +9,21 @@
     "vscode": "^1.74.0"
   },
   "categories": [
-    "Other"
+    "Other",
+    "Debuggers"
   ],
   "activationEvents": [
     "onStartupFinished",
+    "onView:stm32FlashNoDebugView",
     "onCommand:stm32FlashNoDebug.flashDebug",
     "onCommand:stm32FlashNoDebug.flashRelease",
     "onCommand:stm32FlashNoDebug.flashSelected",
-    "onCommand:stm32FlashNoDebug.selectVariant"
+    "onCommand:stm32FlashNoDebug.selectFlashVariant",
+    "onCommand:stm32FlashNoDebug.selectDebugVariant",
+    "onCommand:stm32FlashNoDebug.selectVariant",
+    "onCommand:stm32FlashNoDebug.generateLaunchJson",
+    "onCommand:stm32FlashNoDebug.openLaunchJson",
+    "onCommand:stm32FlashNoDebug.configureCubeProgrammerPath"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -37,11 +44,53 @@
         "title": "STM32: Flash (Selected Variant)"
       },
       {
-        "command": "stm32FlashNoDebug.selectVariant",
+        "command": "stm32FlashNoDebug.selectFlashVariant",
         "category": "STM32",
         "title": "STM32: Select Flash Variant"
+      },
+      {
+        "command": "stm32FlashNoDebug.selectDebugVariant",
+        "category": "STM32",
+        "title": "STM32: Select Preferred Debug Variant"
+      },
+      {
+        "command": "stm32FlashNoDebug.selectVariant",
+        "category": "STM32",
+        "title": "STM32: Select Flash Variant (Legacy)"
+      },
+      {
+        "command": "stm32FlashNoDebug.generateLaunchJson",
+        "category": "STM32",
+        "title": "STM32: Generate/Update Cortex launch.json"
+      },
+      {
+        "command": "stm32FlashNoDebug.openLaunchJson",
+        "category": "STM32",
+        "title": "STM32: Open launch.json"
+      },
+      {
+        "command": "stm32FlashNoDebug.configureCubeProgrammerPath",
+        "category": "STM32",
+        "title": "STM32: Set STM32CubeProgrammer Path"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "stm32FlashNoDebug",
+          "title": "STM32",
+          "icon": "media/stm32.svg"
+        }
+      ]
+    },
+    "views": {
+      "stm32FlashNoDebug": [
+        {
+          "id": "stm32FlashNoDebugView",
+          "name": "STM32 Tools"
+        }
+      ]
+    },
     "configuration": {
       "title": "STM32 Flash No Debug",
       "properties": {
@@ -49,6 +98,11 @@
           "type": "string",
           "default": "C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe",
           "description": "Full path to STM32_Programmer_CLI.exe."
+        },
+        "stm32FlashNoDebug.cubeProgrammerPath": {
+          "type": "string",
+          "default": "C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer",
+          "description": "STM32CubeProgrammer installation directory. Used to resolve SVD files for Cortex-Debug launch generation."
         },
         "stm32FlashNoDebug.firmwarePath": {
           "type": "string",
@@ -80,7 +134,7 @@
           "default": false,
           "description": "When auto-detecting, prefer .hex over .elf/.bin."
         },
-        "stm32FlashNoDebug.selectedVariant": {
+        "stm32FlashNoDebug.flashVariant": {
           "type": "string",
           "default": "debug",
           "enum": [
@@ -88,6 +142,25 @@
             "release"
           ],
           "description": "Default variant used by the status bar flash button."
+        },
+        "stm32FlashNoDebug.debugVariant": {
+          "type": "string",
+          "default": "debug",
+          "enum": [
+            "debug",
+            "release"
+          ],
+          "description": "Preferred variant marker for debug-related workflows in this extension."
+        },
+        "stm32FlashNoDebug.selectedVariant": {
+          "type": "string",
+          "default": "debug",
+          "enum": [
+            "debug",
+            "release"
+          ],
+          "description": "Legacy setting key. Kept for backward compatibility; use stm32FlashNoDebug.flashVariant.",
+          "deprecationMessage": "Use stm32FlashNoDebug.flashVariant instead."
         }
       }
     }

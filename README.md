@@ -1,16 +1,25 @@
-﻿# STM32 Flash No Debug
+# STM32 Flash No Debug
 
-A lightweight VS Code extension to flash STM32 firmware with `STM32_Programmer_CLI` without launching debug.
+A lightweight VS Code extension to flash STM32 firmware with `STM32_Programmer_CLI` and auto-generate Cortex-Debug launch configurations from `.ioc`.
 
 ## Features
 
 - Command: `STM32: Flash (Debug)`
 - Command: `STM32: Flash (Release)`
-- Visual button in status bar: `STM32 Flash <Variant>` to flash directly
-- Visual dropdown in status bar to switch variant: `Debug` / `Release`
+- Command: `STM32: Select Flash Variant`
+- Command: `STM32: Select Preferred Debug Variant`
+- Command: `STM32: Generate/Update Cortex launch.json`
+- Command: `STM32: Open launch.json`
+- Command: `STM32: Set STM32CubeProgrammer Path`
+- Visual button in status bar: `STM32 Flash` to flash directly
+- Variant switching moved to activity bar view (`STM32 Tools`)
+- Activity bar container: `STM32` (quick access for launch generation/configuration)
 - Uses `cmd.exe` + `chcp 437` so progress bars display like EIDE on many Windows setups
 - Supports `.elf`, `.hex`, `.bin` (`.bin` uses configurable download address)
 - Auto-detects firmware from common build folders when path is not configured
+- On activation, checks workspace `.ioc` and upserts two managed `cortex-debug` launch configs: `Debug` + `Release`
+- Device/family inferred from `.ioc` (`Mcu.CPN` / `ProjectManager.DeviceId` / `Mcu.Family`)
+- SVD auto-resolved from `STM32CubeProgrammer/SVD`
 
 ## Install and Run Locally
 
@@ -23,6 +32,8 @@ A lightweight VS Code extension to flash STM32 firmware with `STM32_Programmer_C
 
 - `stm32FlashNoDebug.cliPath`:
   Full path to `STM32_Programmer_CLI.exe`.
+- `stm32FlashNoDebug.cubeProgrammerPath`:
+  STM32CubeProgrammer install directory (used to locate `SVD/*.svd` for generated Cortex launch configs).
 - `stm32FlashNoDebug.firmwarePath`:
   Firmware path (optional). Supports `${workspaceFolder}` and `${workspaceFolderBasename}`.
 - `stm32FlashNoDebug.connectArgs`:
