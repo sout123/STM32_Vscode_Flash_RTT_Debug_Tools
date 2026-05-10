@@ -2,7 +2,7 @@
   "name": "stm32-flash-no-debug",
   "displayName": "STM32 Flash No Debug",
   "description": "Flash STM32 firmware and auto-generate Cortex-Debug launch configs from .ioc in VS Code.",
-  "version": "0.0.5",
+  "version": "0.0.15",
   "publisher": "local",
   "license": "MIT",
   "engines": {
@@ -20,10 +20,16 @@
     "onCommand:stm32FlashNoDebug.flashSelected",
     "onCommand:stm32FlashNoDebug.selectFlashVariant",
     "onCommand:stm32FlashNoDebug.selectDebugVariant",
+    "onCommand:stm32FlashNoDebug.selectProbeType",
+    "onCommand:stm32FlashNoDebug.toggleRttView",
+    "onCommand:stm32FlashNoDebug.toggleAutoStartRttAfterFlash",
     "onCommand:stm32FlashNoDebug.selectVariant",
     "onCommand:stm32FlashNoDebug.generateLaunchJson",
     "onCommand:stm32FlashNoDebug.openLaunchJson",
-    "onCommand:stm32FlashNoDebug.configureCubeProgrammerPath"
+    "onCommand:stm32FlashNoDebug.configureCubeProgrammerPath",
+    "onCommand:stm32FlashNoDebug.configureOpenOcdPath",
+    "onCommand:stm32FlashNoDebug.configureJlinkPath",
+    "onCommand:stm32FlashNoDebug.configureJlinkDevice"
   ],
   "main": "./extension.js",
   "contributes": {
@@ -54,6 +60,21 @@
         "title": "STM32: Select Preferred Debug Variant"
       },
       {
+        "command": "stm32FlashNoDebug.selectProbeType",
+        "category": "STM32",
+        "title": "STM32: Select Probe Type"
+      },
+      {
+        "command": "stm32FlashNoDebug.toggleRttView",
+        "category": "STM32",
+        "title": "STM32: Toggle RTT View"
+      },
+      {
+        "command": "stm32FlashNoDebug.toggleAutoStartRttAfterFlash",
+        "category": "STM32",
+        "title": "STM32: Toggle RTT After DAPLink Flash"
+      },
+      {
         "command": "stm32FlashNoDebug.selectVariant",
         "category": "STM32",
         "title": "STM32: Select Flash Variant (Legacy)"
@@ -72,6 +93,21 @@
         "command": "stm32FlashNoDebug.configureCubeProgrammerPath",
         "category": "STM32",
         "title": "STM32: Set STM32CubeProgrammer Path"
+      },
+      {
+        "command": "stm32FlashNoDebug.configureOpenOcdPath",
+        "category": "STM32",
+        "title": "STM32: Set OpenOCD Path"
+      },
+      {
+        "command": "stm32FlashNoDebug.configureJlinkPath",
+        "category": "STM32",
+        "title": "STM32: Set SEGGER J-Link Path"
+      },
+      {
+        "command": "stm32FlashNoDebug.configureJlinkDevice",
+        "category": "STM32",
+        "title": "STM32: Set J-Link Device"
       }
     ],
     "viewsContainers": {
@@ -97,12 +133,36 @@
         "stm32FlashNoDebug.cliPath": {
           "type": "string",
           "default": "C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe",
-          "description": "Full path to STM32_Programmer_CLI.exe."
+          "scope": "application",
+          "description": "Full path to STM32_Programmer_CLI.exe. This is synchronized from stm32FlashNoDebug.cubeProgrammerPath for compatibility; flashing derives the CLI path from the install directory."
         },
         "stm32FlashNoDebug.cubeProgrammerPath": {
           "type": "string",
           "default": "C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer",
-          "description": "STM32CubeProgrammer installation directory. Used to resolve SVD files for Cortex-Debug launch generation."
+          "scope": "application",
+          "description": "Global STM32CubeProgrammer installation directory. Used to resolve SVD files and derive bin\\STM32_Programmer_CLI.exe across all workspaces."
+        },
+        "stm32FlashNoDebug.jlinkPath": {
+          "type": "string",
+          "default": "C:\\Program Files\\SEGGER\\JLink",
+          "scope": "application",
+          "description": "Global SEGGER J-Link installation directory. Used to resolve JLinkGDBServerCL.exe for debugging and JLink.exe for flashing across all workspaces."
+        },
+        "stm32FlashNoDebug.jlinkDevice": {
+          "type": "string",
+          "default": "",
+          "description": "J-Link device name used for J-Link debugging and flashing. Leave empty to infer from .ioc, for example STM32F407VGT6 becomes STM32F407VG."
+        },
+        "stm32FlashNoDebug.openOcdPath": {
+          "type": "string",
+          "default": "openocd",
+          "scope": "application",
+          "description": "Global path or command name for openocd. Used by DAPLink/CMSIS-DAP debug and flash flows across all workspaces."
+        },
+        "stm32FlashNoDebug.daplinkInterfaceConfig": {
+          "type": "string",
+          "default": "interface/cmsis-dap.cfg",
+          "description": "OpenOCD interface config used for DAPLink/CMSIS-DAP debug and flash flows."
         },
         "stm32FlashNoDebug.firmwarePath": {
           "type": "string",
@@ -134,6 +194,11 @@
           "default": false,
           "description": "When auto-detecting, prefer .hex over .elf/.bin."
         },
+        "stm32FlashNoDebug.autoGenerateLaunchOnStartup": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically generate/update managed Cortex-Debug launch configurations when the extension starts."
+        },
         "stm32FlashNoDebug.flashVariant": {
           "type": "string",
           "default": "debug",
@@ -150,7 +215,68 @@
             "debug",
             "release"
           ],
-          "description": "Preferred variant marker for debug-related workflows in this extension."
+          "description": "Preferred variant for generated Cortex-Debug configuration ordering."
+        },
+        "stm32FlashNoDebug.probeType": {
+          "type": "string",
+          "default": "stlink",
+          "enum": [
+            "stlink",
+            "jlink",
+            "daplink"
+          ],
+          "enumDescriptions": [
+            "Use ST-Link with OpenOCD as the Cortex-Debug server.",
+            "Use J-Link GDB Server as the Cortex-Debug server.",
+            "Use DAPLink/CMSIS-DAP with OpenOCD as the Cortex-Debug server."
+          ],
+          "description": "Probe/debug server used by generated Cortex-Debug launch configurations."
+        },
+        "stm32FlashNoDebug.enableRttView": {
+          "type": "boolean",
+          "default": false,
+          "description": "Add Cortex-Debug rttConfig to generated launch configurations to open the RTT console view."
+        },
+        "stm32FlashNoDebug.autoStartRttAfterDaplinkFlash": {
+          "type": "boolean",
+          "default": false,
+          "description": "After a successful DAPLink/OpenOCD flash, automatically start the external RTT TCP adapter. Keep the RTT Hub running separately."
+        },
+        "stm32FlashNoDebug.rttBridgeScript": {
+          "type": "string",
+          "default": "",
+          "description": "Path to RTT_To_TCP start_bridge.py, or the RTT_To_TCP directory containing start_bridge.py. Used to start the RTT adapter after DAPLink flashing. Supports ${workspaceFolder}."
+        },
+        "stm32FlashNoDebug.rttAdapterPort": {
+          "type": "number",
+          "default": 51001,
+          "description": "Internal RTT adapter port used by the persistent RTT TCP Hub."
+        },
+        "stm32FlashNoDebug.rttPyocdTarget": {
+          "type": "string",
+          "default": "",
+          "description": "pyOCD target passed to the DAPLink RTT adapter. Leave empty to infer from .ioc when possible."
+        },
+        "stm32FlashNoDebug.rttPyocdFrequency": {
+          "type": "string",
+          "default": "4000000",
+          "description": "SWD frequency passed to the DAPLink RTT adapter."
+        },
+        "stm32FlashNoDebug.rttPyocdConnect": {
+          "type": "string",
+          "default": "attach",
+          "enum": [
+            "halt",
+            "pre-reset",
+            "under-reset",
+            "attach"
+          ],
+          "description": "pyOCD connect mode passed to the DAPLink RTT adapter."
+        },
+        "stm32FlashNoDebug.rttAdapterExtraArgs": {
+          "type": "string",
+          "default": "",
+          "description": "Extra command-line arguments appended when starting the RTT adapter, for example --rtt-address 0x20000000 --rtt-size 0x20000."
         },
         "stm32FlashNoDebug.selectedVariant": {
           "type": "string",

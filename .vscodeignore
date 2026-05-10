@@ -1,0 +1,4 @@
+.vscode/**
+*.vsix
+testvscode.ioc
+launch.json

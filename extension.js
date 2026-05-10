@@ -5,17 +5,42 @@ const path = require('path');
 const EXTENSION_ID = 'stm32FlashNoDebug';
 const MANAGED_BY = `${EXTENSION_ID}`;
 const DEFAULT_CUBE_PROGRAMMER_PATH = 'C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer';
+const CUBE_PROGRAMMER_CLI_RELATIVE_PATH = ['bin', 'STM32_Programmer_CLI.exe'];
+const DEFAULT_JLINK_PATH = 'C:\\Program Files\\SEGGER\\JLink';
+const JLINK_GDB_SERVER_EXE = 'JLinkGDBServerCL.exe';
+const JLINK_COMMANDER_EXE = 'JLink.exe';
+const DEFAULT_OPENOCD_PATH = 'openocd';
+const DAPLINK_INTERFACE_CFG = 'interface/cmsis-dap.cfg';
+const DEFAULT_RTT_BRIDGE_SCRIPT = '';
+const AUTO_START_RTT_STATE_KEY = `${MANAGED_BY}.autoStartRttAfterDaplinkFlash`;
 
 let flashTerminal;
+let rttAdapterTerminal;
 let flashStatusItem;
 let toolsProvider;
+let extensionContext;
 
 function normalizeVariant(value) {
   return value === 'release' ? 'release' : 'debug';
 }
 
+function normalizeProbeType(value) {
+  const normalized = String(value || '').toLowerCase();
+  if (normalized === 'jlink' || normalized === 'daplink') {
+    return normalized;
+  }
+  return 'stlink';
+}
+
 function variantLabel(variant) {
   return variant === 'release' ? 'Release' : 'Debug';
+}
+
+function probeTypeLabel(probeType) {
+  if (probeType === 'daplink') {
+    return 'DAPLink';
+  }
+  return probeType === 'jlink' ? 'J-Link' : 'ST-Link';
 }
 
 function getSelectedFlashVariant() {
@@ -26,6 +51,21 @@ function getSelectedFlashVariant() {
 function getSelectedDebugVariant() {
   const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
   return normalizeVariant(cfg.get('debugVariant', 'debug'));
+}
+
+function getSelectedProbeType() {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  return normalizeProbeType(cfg.get('probeType', 'stlink'));
+}
+
+function isRttViewEnabled() {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  return cfg.get('enableRttView', false) === true;
+}
+
+function isAutoStartRttAfterDaplinkFlashEnabled() {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  return cfg.get('autoStartRttAfterDaplinkFlash', extensionContext?.globalState.get(AUTO_START_RTT_STATE_KEY, false)) === true;
 }
 
 async function setSelectedFlashVariant(variant) {
@@ -41,18 +81,51 @@ async function setSelectedDebugVariant(variant) {
   await cfg.update('debugVariant', normalizeVariant(variant), vscode.ConfigurationTarget.Workspace);
 }
 
+async function setSelectedProbeType(probeType) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  await cfg.update('probeType', normalizeProbeType(probeType), vscode.ConfigurationTarget.Workspace);
+}
+
+async function setRttViewEnabled(enabled) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  await cfg.update('enableRttView', enabled === true, vscode.ConfigurationTarget.Workspace);
+}
+
+async function refreshManagedLaunchIfPresent(context) {
+  const folder = getWorkspaceFolder({ showError: false });
+  if (!folder) {
+    return;
+  }
+
+  const launchPath = path.join(folder.uri.fsPath, '.vscode', 'launch.json');
+  if (!fileExists(launchPath)) {
+    return;
+  }
+
+  await ensureCortexLaunchForWorkspace(context, { silent: true });
+}
+
 function updateStatusBarItems() {
   const variant = getSelectedFlashVariant();
   const label = variantLabel(variant);
+  const probeType = probeTypeLabel(getSelectedProbeType());
 
   if (flashStatusItem) {
     flashStatusItem.text = '$(rocket) STM32 Flash';
-    flashStatusItem.tooltip = `Flash firmware (current variant: ${label})`;
+    flashStatusItem.tooltip = `Flash firmware (current variant: ${label}, probe: ${probeType})`;
   }
 }
 
 function quoteCmdArg(value) {
   return `"${String(value).replace(/"/g, '""')}"`;
+}
+
+function quoteExecutable(value) {
+  const text = String(value || '').trim();
+  if (!text) {
+    return '';
+  }
+  return /[\\/:\s]/.test(text) ? quoteCmdArg(text) : text;
 }
 
 function splitArgs(input) {
@@ -79,6 +152,255 @@ function expandVars(raw, workspaceFolder) {
   return raw
     .replace(/\$\{workspaceFolder\}/g, ws)
     .replace(/\$\{workspaceFolderBasename\}/g, base);
+}
+
+function getCubeProgrammerRoot(workspaceFolder) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const inspected = cfg.inspect('cubeProgrammerPath');
+  return expandVars(inspected?.globalValue || DEFAULT_CUBE_PROGRAMMER_PATH, workspaceFolder).trim();
+}
+
+function getCubeProgrammerCliPath(cubeProgrammerRoot) {
+  return path.join(cubeProgrammerRoot, ...CUBE_PROGRAMMER_CLI_RELATIVE_PATH);
+}
+
+function getConfiguredCliPath(workspaceFolder) {
+  const cubeProgrammerRoot = getCubeProgrammerRoot(workspaceFolder);
+  const derivedCliPath = getCubeProgrammerCliPath(cubeProgrammerRoot);
+
+  return {
+    cubeProgrammerRoot,
+    cliPath: derivedCliPath,
+    derivedCliPath
+  };
+}
+
+function getJlinkRoot(workspaceFolder) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const inspected = cfg.inspect('jlinkPath');
+  return expandVars(inspected?.globalValue || DEFAULT_JLINK_PATH, workspaceFolder).trim();
+}
+
+function getJlinkGdbServerPath(jlinkRoot) {
+  return path.join(jlinkRoot, JLINK_GDB_SERVER_EXE);
+}
+
+function getJlinkCommanderPath(jlinkRoot) {
+  return path.join(jlinkRoot, JLINK_COMMANDER_EXE);
+}
+
+function getConfiguredJlinkPaths(workspaceFolder) {
+  const jlinkRoot = getJlinkRoot(workspaceFolder);
+  return {
+    jlinkRoot,
+    gdbServerPath: getJlinkGdbServerPath(jlinkRoot),
+    commanderPath: getJlinkCommanderPath(jlinkRoot)
+  };
+}
+
+function normalizeJlinkDeviceName(value) {
+  return String(value || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '');
+}
+
+function toJlinkDeviceName(deviceToken) {
+  const normalized = normalizeJlinkDeviceName(deviceToken);
+  const match = normalized.match(/^(STM32[A-Z]\d{3}[A-Z0-9]{2})/);
+  return match ? match[1] : normalized;
+}
+
+function getConfiguredJlinkDevice(workspaceFolder, deviceToken) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const configured = normalizeJlinkDeviceName(expandVars(cfg.get('jlinkDevice', ''), workspaceFolder));
+  return toJlinkDeviceName(configured || deviceToken);
+}
+
+function getOpenOcdPath(workspaceFolder) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const inspected = cfg.inspect('openOcdPath');
+  return expandVars(inspected?.globalValue || DEFAULT_OPENOCD_PATH, workspaceFolder).trim() || DEFAULT_OPENOCD_PATH;
+}
+
+function getDaplinkInterfaceConfig(workspaceFolder) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  return expandVars(cfg.get('daplinkInterfaceConfig', DAPLINK_INTERFACE_CFG), workspaceFolder).trim() || DAPLINK_INTERFACE_CFG;
+}
+
+function getRttBridgeScript(workspaceFolder) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const configured = expandVars(cfg.get('rttBridgeScript', DEFAULT_RTT_BRIDGE_SCRIPT), workspaceFolder).trim();
+  if (!configured) {
+    return '';
+  }
+  if (dirExists(configured)) {
+    return path.join(configured, 'start_bridge.py');
+  }
+  return configured;
+}
+
+function buildDaplinkRttAdapterCommand(workspaceFolder) {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const script = getRttBridgeScript(workspaceFolder);
+  if (!script) {
+    return '';
+  }
+  if (!fileExists(script)) {
+    return '';
+  }
+
+  const workspacePath = workspaceFolder?.uri?.fsPath || '';
+  const inferredTarget = workspacePath
+    ? getConfiguredJlinkDevice(workspaceFolder, getIocDeviceTokenFromWorkspace(workspacePath)).toLowerCase()
+    : '';
+  const target = cfg.get('rttPyocdTarget', '') || inferredTarget;
+  if (!target) {
+    return '';
+  }
+  const frequency = cfg.get('rttPyocdFrequency', '4000000');
+  const connect = cfg.get('rttPyocdConnect', 'attach');
+  const adapterPort = cfg.get('rttAdapterPort', 51001);
+  const extraArgs = splitArgs(cfg.get('rttAdapterExtraArgs', ''));
+  const parts = [
+    'python',
+    quoteCmdArg(script),
+    '--backend',
+    'daplink',
+    '--adapter-only',
+    '--adapter-port',
+    String(adapterPort),
+    '--target',
+    quoteCmdArg(target),
+    '--frequency',
+    quoteCmdArg(frequency),
+    '--connect',
+    quoteCmdArg(connect),
+    ...extraArgs.map(quoteCmdArg)
+  ];
+  return parts.join(' ');
+}
+
+function getDaplinkRttAdapterStatus(workspaceFolder) {
+  const script = getRttBridgeScript(workspaceFolder);
+  if (!script) {
+    return 'set stm32FlashNoDebug.rttBridgeScript';
+  }
+  if (!fileExists(script)) {
+    return `RTT bridge script not found: ${script}`;
+  }
+
+  const workspacePath = workspaceFolder?.uri?.fsPath || '';
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const inferredTarget = workspacePath
+    ? getConfiguredJlinkDevice(workspaceFolder, getIocDeviceTokenFromWorkspace(workspacePath)).toLowerCase()
+    : '';
+  const target = cfg.get('rttPyocdTarget', '') || inferredTarget;
+  if (!target) {
+    return 'set stm32FlashNoDebug.rttPyocdTarget or provide a valid .ioc';
+  }
+  return '';
+}
+
+function stripJsonComments(text) {
+  let output = '';
+  let inString = false;
+  let stringQuote = '';
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    const next = text[i + 1];
+
+    if (inString) {
+      output += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === stringQuote) {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inString = true;
+      stringQuote = ch;
+      output += ch;
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      while (i < text.length && text[i] !== '\n') {
+        i += 1;
+      }
+      output += '\n';
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        output += text[i] === '\n' ? '\n' : ' ';
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+
+    output += ch;
+  }
+
+  return output;
+}
+
+function stripTrailingCommas(text) {
+  let output = '';
+  let inString = false;
+  let stringQuote = '';
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+
+    if (inString) {
+      output += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === stringQuote) {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      inString = true;
+      stringQuote = ch;
+      output += ch;
+      continue;
+    }
+
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < text.length && /\s/.test(text[j])) {
+        j += 1;
+      }
+      if (text[j] === '}' || text[j] === ']') {
+        continue;
+      }
+    }
+
+    output += ch;
+  }
+
+  return output;
+}
+
+function parseJsonc(text) {
+  return JSON.parse(stripTrailingCommas(stripJsonComments(text)));
 }
 
 function getWorkspaceFolder(options = {}) {
@@ -153,27 +475,43 @@ function findNewestByExt(rootDir, extList) {
   return candidates[0]?.full;
 }
 
+function getProjectNameCandidates(workspacePath) {
+  const candidates = [path.basename(workspacePath)];
+  const iocPath = findIocFile(workspacePath);
+  if (iocPath) {
+    try {
+      const iocName = getProjectName({ name: path.basename(workspacePath) }, parseIocFile(iocPath));
+      if (iocName) {
+        candidates.unshift(iocName);
+      }
+    } catch {
+      // Fall back to workspace folder name.
+    }
+  }
+  return [...new Set(candidates.filter(Boolean))];
+}
+
+function makeFirmwareCandidates(workspacePath, folders, names) {
+  const result = [];
+  for (const folderName of folders) {
+    for (const name of names) {
+      for (const ext of ['.elf', '.hex', '.bin']) {
+        result.push(path.join(workspacePath, ...folderName, `${name}${ext}`));
+      }
+    }
+  }
+  return result;
+}
+
 function autoDetectFirmware(workspacePath, preferHex) {
-  const base = path.basename(workspacePath);
+  const names = getProjectNameCandidates(workspacePath);
   const preferred = preferHex ? ['.hex', '.elf', '.bin'] : ['.elf', '.hex', '.bin'];
 
-  const directCandidates = [
-    path.join(workspacePath, 'build', 'Debug', `${base}.elf`),
-    path.join(workspacePath, 'build', 'Debug', `${base}.hex`),
-    path.join(workspacePath, 'build', 'Debug', `${base}.bin`),
-    path.join(workspacePath, 'build', 'Release', `${base}.elf`),
-    path.join(workspacePath, 'build', 'Release', `${base}.hex`),
-    path.join(workspacePath, 'build', 'Release', `${base}.bin`),
-    path.join(workspacePath, 'build', `${base}.elf`),
-    path.join(workspacePath, 'build', `${base}.hex`),
-    path.join(workspacePath, 'build', `${base}.bin`),
-    path.join(workspacePath, 'Debug', `${base}.elf`),
-    path.join(workspacePath, 'Debug', `${base}.hex`),
-    path.join(workspacePath, 'Debug', `${base}.bin`),
-    path.join(workspacePath, 'Release', `${base}.elf`),
-    path.join(workspacePath, 'Release', `${base}.hex`),
-    path.join(workspacePath, 'Release', `${base}.bin`)
-  ];
+  const directCandidates = makeFirmwareCandidates(
+    workspacePath,
+    [['build', 'Debug'], ['build', 'Release'], ['build'], ['Debug'], ['Release']],
+    names
+  );
 
   const direct = directCandidates.find(fileExists);
   if (direct) {
@@ -213,18 +551,15 @@ function autoDetectFirmware(workspacePath, preferHex) {
 }
 
 function detectFirmwareInVariant(workspacePath, variant, preferHex) {
-  const base = path.basename(workspacePath);
+  const names = getProjectNameCandidates(workspacePath);
   const preferred = preferHex ? ['.hex', '.elf', '.bin'] : ['.elf', '.hex', '.bin'];
   const folderName = variant === 'release' ? 'Release' : 'Debug';
 
-  const directCandidates = [
-    path.join(workspacePath, 'build', folderName, `${base}.elf`),
-    path.join(workspacePath, 'build', folderName, `${base}.hex`),
-    path.join(workspacePath, 'build', folderName, `${base}.bin`),
-    path.join(workspacePath, folderName, `${base}.elf`),
-    path.join(workspacePath, folderName, `${base}.hex`),
-    path.join(workspacePath, folderName, `${base}.bin`)
-  ];
+  const directCandidates = makeFirmwareCandidates(
+    workspacePath,
+    [['build', folderName], [folderName]],
+    names
+  );
 
   const direct = directCandidates.find(fileExists);
   if (direct) {
@@ -258,6 +593,103 @@ function getTerminal(cwd) {
     });
   }
   return flashTerminal;
+}
+
+function disposeRttAdapterTerminal() {
+  if (rttAdapterTerminal) {
+    rttAdapterTerminal.dispose();
+    rttAdapterTerminal = undefined;
+  }
+}
+
+function getRttAdapterTerminal(cwd) {
+  if (!rttAdapterTerminal || rttAdapterTerminal.exitStatus) {
+    rttAdapterTerminal = vscode.window.createTerminal({
+      name: 'STM32 RTT Adapter',
+      cwd,
+      shellPath: 'C:\\Windows\\System32\\cmd.exe',
+      shellArgs: ['/d', '/k']
+    });
+  }
+  return rttAdapterTerminal;
+}
+
+function getDaplinkRttRestartMarkerPath(workspacePath) {
+  const vscodeDir = path.join(workspacePath, '.vscode');
+  ensureDir(vscodeDir);
+  return path.join(vscodeDir, `${EXTENSION_ID}-daplink-rtt-ready.flag`);
+}
+
+function buildSignalFileCommand(markerPath) {
+  return `type nul > ${quoteCmdArg(markerPath)}`;
+}
+
+function buildWaitForFileCommand(markerPath, nextCommand) {
+  const escapedMarker = markerPath.replace(/'/g, "''");
+  const wait = `powershell -NoProfile -ExecutionPolicy Bypass -Command "while (!(Test-Path -LiteralPath '${escapedMarker}')) { Start-Sleep -Milliseconds 300 }"`;
+  return `${wait} && del ${quoteCmdArg(markerPath)} >nul 2>nul & ${nextCommand}`;
+}
+
+function getJlinkLoadCommand(firmware, binAddress) {
+  const ext = path.extname(firmware).toLowerCase();
+  if (ext === '.bin') {
+    return `loadbin ${firmware.replace(/\\/g, '/')}, ${binAddress}`;
+  }
+  return `loadfile ${firmware.replace(/\\/g, '/')}`;
+}
+
+function writeJlinkFlashScript(workspacePath, device, firmware, binAddress) {
+  const scriptPath = path.join(workspacePath, '.vscode', `${EXTENSION_ID}-jlink-flash.jlink`);
+  ensureDir(path.dirname(scriptPath));
+
+  const lines = [
+    `device ${device}`,
+    'if SWD',
+    'speed 4000',
+    'r',
+    'h',
+    getJlinkLoadCommand(firmware, binAddress),
+    'r',
+    'g',
+    'q'
+  ];
+  fs.writeFileSync(scriptPath, `${lines.join('\n')}\n`, 'utf8');
+  return scriptPath;
+}
+
+function getIocDeviceTokenFromWorkspace(workspacePath) {
+  const iocPath = findIocFile(workspacePath);
+  if (!iocPath) {
+    return '';
+  }
+
+  try {
+    const iocMap = parseIocFile(iocPath);
+    return normalizeDeviceToken(iocMap['Mcu.CPN'] || iocMap['ProjectManager.DeviceId']);
+  } catch {
+    return '';
+  }
+}
+
+function getOpenOcdProgramCommand(firmware, binAddress) {
+  const normalizedFirmware = firmware.replace(/\\/g, '/').replace(/[{}]/g, '');
+  const ext = path.extname(firmware).toLowerCase();
+  if (ext === '.bin') {
+    return `program {${normalizedFirmware}} ${binAddress} verify reset exit`;
+  }
+  return `program {${normalizedFirmware}} verify reset exit`;
+}
+
+function buildDaplinkOpenOcdCommand(openOcdPath, interfaceCfg, targetCfg, firmware, binAddress) {
+  return [
+    quoteExecutable(openOcdPath),
+    '-f',
+    quoteCmdArg(interfaceCfg),
+    '-f',
+    quoteCmdArg(targetCfg),
+    '-c',
+    quoteCmdArg(getOpenOcdProgramCommand(firmware, binAddress))
+  ].join(' ');
 }
 
 function findIocFile(workspacePath) {
@@ -359,9 +791,7 @@ function getOpenOcdTargetByFamily(family) {
 }
 
 function chooseSvdFilePath(workspaceFolder, iocMap) {
-  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
-  const configuredRoot = expandVars(cfg.get('cubeProgrammerPath', DEFAULT_CUBE_PROGRAMMER_PATH), workspaceFolder).trim();
-  const svdRoot = path.join(configuredRoot, 'SVD');
+  const svdRoot = path.join(getCubeProgrammerRoot(workspaceFolder), 'SVD');
 
   if (!dirExists(svdRoot)) {
     return '';
@@ -442,7 +872,11 @@ function readLaunchJson(filePath) {
   }
 
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw.trim()) {
+      return { version: '0.2.0', configurations: [] };
+    }
+    const parsed = parseJsonc(raw);
     if (!Array.isArray(parsed.configurations)) {
       parsed.configurations = [];
     }
@@ -450,8 +884,8 @@ function readLaunchJson(filePath) {
       parsed.version = '0.2.0';
     }
     return parsed;
-  } catch {
-    return { version: '0.2.0', configurations: [] };
+  } catch (error) {
+    throw new Error(`Failed to parse launch.json: ${error.message}`);
   }
 }
 
@@ -461,22 +895,19 @@ function getProjectName(workspaceFolder, iocMap) {
 }
 
 function createManagedCortexConfig(params) {
-  const { variant, projectName, device, family, svdFile } = params;
+  const { variant, projectName, device, family, svdFile, probeType, enableRttView, jlinkGdbServerPath, openOcdPath, daplinkInterfaceConfig } = params;
   const variantFolder = variant === 'release' ? 'Release' : 'Debug';
   const targetCfg = getOpenOcdTargetByFamily(family);
+  const normalizedProbeType = normalizeProbeType(probeType);
 
   const cfg = {
-    name: `STM32 Cortex-Debug (${variantFolder})`,
+    __managedBy: MANAGED_BY,
+    name: `STM32 Cortex-Debug (${variantFolder}, ${probeTypeLabel(normalizedProbeType)})`,
     type: 'cortex-debug',
     request: 'launch',
     cwd: '${workspaceFolder}',
     executable: '${workspaceFolder}/build/' + variantFolder + '/' + projectName + '.elf',
-    servertype: 'openocd',
     device: device || projectName,
-    configFiles: [
-      'interface/stlink.cfg',
-      targetCfg
-    ],
     liveWatch: {
       enabled: true,
       samplesPerSecond: 4
@@ -484,8 +915,45 @@ function createManagedCortexConfig(params) {
     runToEntryPoint: 'main'
   };
 
+  if (normalizedProbeType === 'jlink') {
+    cfg.servertype = 'jlink';
+    cfg.interface = 'swd';
+    if (jlinkGdbServerPath) {
+      cfg.serverpath = jlinkGdbServerPath.replace(/\\/g, '/');
+    }
+  } else if (normalizedProbeType === 'daplink') {
+    cfg.servertype = 'openocd';
+    if (openOcdPath) {
+      cfg.serverpath = openOcdPath.replace(/\\/g, '/');
+    }
+    cfg.configFiles = [
+      daplinkInterfaceConfig || DAPLINK_INTERFACE_CFG,
+      targetCfg
+    ];
+  } else {
+    cfg.servertype = 'openocd';
+    cfg.configFiles = [
+      'interface/stlink.cfg',
+      targetCfg
+    ];
+  }
+
   if (svdFile) {
     cfg.svdFile = svdFile;
+  }
+
+  if (enableRttView) {
+    cfg.rttConfig = {
+      enabled: true,
+      address: 'auto',
+      decoders: [
+        {
+          label: '',
+          port: 0,
+          type: 'console'
+        }
+      ]
+    };
   }
 
   return cfg;
@@ -493,7 +961,6 @@ function createManagedCortexConfig(params) {
 
 function upsertManagedCortexConfigs(launchData, generatedConfigs) {
   const existing = Array.isArray(launchData.configurations) ? launchData.configurations : [];
-  const managedNames = new Set(generatedConfigs.map((c) => c?.name).filter(Boolean));
   const kept = existing.filter((c) => {
     if (!c || typeof c !== 'object') {
       return true;
@@ -501,12 +968,27 @@ function upsertManagedCortexConfigs(launchData, generatedConfigs) {
     if (c.__managedBy === MANAGED_BY) {
       return false;
     }
-    if (c.type === 'cortex-debug' && managedNames.has(c.name)) {
-      return false;
-    }
     return true;
   });
-  launchData.configurations = [...kept, ...generatedConfigs];
+
+  const usedNames = new Set(kept.map((c) => c?.name).filter(Boolean));
+  const uniqueGeneratedConfigs = generatedConfigs.map((config) => {
+    if (!usedNames.has(config.name)) {
+      usedNames.add(config.name);
+      return config;
+    }
+
+    const renamed = { ...config, name: `${config.name} (Managed)` };
+    let suffix = 2;
+    while (usedNames.has(renamed.name)) {
+      renamed.name = `${config.name} (Managed ${suffix})`;
+      suffix += 1;
+    }
+    usedNames.add(renamed.name);
+    return renamed;
+  });
+
+  launchData.configurations = [...kept, ...uniqueGeneratedConfigs];
   launchData.version = launchData.version || '0.2.0';
   return launchData;
 }
@@ -542,37 +1024,50 @@ async function ensureCortexLaunchForWorkspace(context, options = {}) {
   const familyToken = normalizeDeviceToken(iocMap['Mcu.Family']);
   const projectName = getProjectName(folder, iocMap);
   const svdFile = chooseSvdFilePath(folder, iocMap);
+  const probeType = getSelectedProbeType();
+  const enableRttView = isRttViewEnabled();
+  const { gdbServerPath } = getConfiguredJlinkPaths(folder);
+  const debugDevice = probeType === 'jlink'
+    ? getConfiguredJlinkDevice(folder, deviceToken)
+    : deviceToken;
+  const openOcdPath = getOpenOcdPath(folder);
+  const daplinkInterfaceConfig = getDaplinkInterfaceConfig(folder);
 
-  const generated = [
-    createManagedCortexConfig({
-      variant: 'debug',
-      projectName,
-      device: deviceToken,
-      family: familyToken,
-      svdFile
-    }),
-    createManagedCortexConfig({
-      variant: 'release',
-      projectName,
-      device: deviceToken,
-      family: familyToken,
-      svdFile
-    })
-  ];
+  const selectedDebugVariant = getSelectedDebugVariant();
+  const generated = [createManagedCortexConfig({
+    variant: selectedDebugVariant,
+    projectName,
+    device: debugDevice,
+    family: familyToken,
+    svdFile,
+    probeType,
+    enableRttView,
+    jlinkGdbServerPath: gdbServerPath,
+    openOcdPath,
+    daplinkInterfaceConfig
+  })];
 
   const vscodeDir = path.join(workspacePath, '.vscode');
   const launchPath = path.join(vscodeDir, 'launch.json');
   ensureDir(vscodeDir);
 
   const previousText = fileExists(launchPath) ? fs.readFileSync(launchPath, 'utf8') : '';
-  const launchData = readLaunchJson(launchPath);
+  let launchData;
+  try {
+    launchData = readLaunchJson(launchPath);
+  } catch (error) {
+    if (!silent) {
+      vscode.window.showErrorMessage(`STM32: ${error.message}. Existing launch.json was not changed.`);
+    }
+    return false;
+  }
   const merged = upsertManagedCortexConfigs(launchData, generated);
   const nextText = `${JSON.stringify(merged, null, 2)}\n`;
 
   if (previousText !== nextText) {
     fs.writeFileSync(launchPath, nextText, 'utf8');
     if (!silent) {
-      vscode.window.showInformationMessage('STM32: launch.json updated with Cortex-Debug Debug/Release configurations.');
+      vscode.window.showInformationMessage(`STM32: launch.json updated with Cortex-Debug ${probeTypeLabel(probeType)} ${variantLabel(selectedDebugVariant)} configuration.`);
     }
   } else if (!silent) {
     vscode.window.showInformationMessage('STM32: Cortex-Debug configurations are already up to date.');
@@ -609,7 +1104,7 @@ async function configureCubeProgrammerPath() {
   }
 
   const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
-  const current = cfg.get('cubeProgrammerPath', DEFAULT_CUBE_PROGRAMMER_PATH);
+  const current = getCubeProgrammerRoot(folder);
   const input = await vscode.window.showInputBox({
     title: 'STM32CubeProgrammer Path',
     prompt: 'Enter STM32CubeProgrammer installation directory',
@@ -621,8 +1116,131 @@ async function configureCubeProgrammerPath() {
     return;
   }
 
-  await cfg.update('cubeProgrammerPath', input.trim(), vscode.ConfigurationTarget.Workspace);
-  vscode.window.showInformationMessage('STM32: cubeProgrammerPath updated. You can regenerate launch.json now.');
+  const cubeProgrammerRoot = input.trim();
+  if (!cubeProgrammerRoot) {
+    vscode.window.showErrorMessage('STM32: CubeProgrammer path cannot be empty.');
+    return;
+  }
+
+  const cliPath = getCubeProgrammerCliPath(cubeProgrammerRoot);
+  await cfg.update('cubeProgrammerPath', cubeProgrammerRoot, vscode.ConfigurationTarget.Global);
+  await cfg.update('cliPath', cliPath, vscode.ConfigurationTarget.Global);
+
+  if (toolsProvider) {
+    toolsProvider.refresh();
+  }
+
+  const message = fileExists(cliPath)
+    ? 'STM32: global CubeProgrammer path and CLI path updated. You can regenerate launch.json now.'
+    : 'STM32: global CubeProgrammer path updated, but STM32_Programmer_CLI.exe was not found under bin.';
+  vscode.window.showInformationMessage(message);
+}
+
+async function configureOpenOcdPath() {
+  const folder = getWorkspaceFolder();
+  if (!folder) {
+    return;
+  }
+
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const current = getOpenOcdPath(folder);
+  const input = await vscode.window.showInputBox({
+    title: 'OpenOCD Path',
+    prompt: 'Enter openocd command name or full path to openocd.exe',
+    value: current,
+    ignoreFocusOut: true
+  });
+
+  if (input === undefined) {
+    return;
+  }
+
+  const openOcdPath = input.trim();
+  if (!openOcdPath) {
+    vscode.window.showErrorMessage('STM32: OpenOCD path cannot be empty.');
+    return;
+  }
+
+  await cfg.update('openOcdPath', openOcdPath, vscode.ConfigurationTarget.Global);
+  await refreshManagedLaunchIfPresent();
+  if (toolsProvider) {
+    toolsProvider.refresh();
+  }
+  vscode.window.showInformationMessage('STM32: global OpenOCD path updated. launch.json was refreshed if present.');
+}
+
+async function configureJlinkPath() {
+  const folder = getWorkspaceFolder();
+  if (!folder) {
+    return;
+  }
+
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const current = getJlinkRoot(folder);
+  const input = await vscode.window.showInputBox({
+    title: 'SEGGER J-Link Path',
+    prompt: 'Enter SEGGER J-Link installation directory',
+    value: current,
+    ignoreFocusOut: true
+  });
+
+  if (input === undefined) {
+    return;
+  }
+
+  const jlinkRoot = input.trim();
+  if (!jlinkRoot) {
+    vscode.window.showErrorMessage('STM32: J-Link path cannot be empty.');
+    return;
+  }
+
+  await cfg.update('jlinkPath', jlinkRoot, vscode.ConfigurationTarget.Global);
+  await refreshManagedLaunchIfPresent();
+  if (toolsProvider) {
+    toolsProvider.refresh();
+  }
+
+  const { gdbServerPath, commanderPath } = getConfiguredJlinkPaths(folder);
+  const message = fileExists(gdbServerPath) && fileExists(commanderPath)
+    ? 'STM32: global J-Link path updated. launch.json was refreshed if present.'
+    : 'STM32: global J-Link path updated, but JLinkGDBServerCL.exe or JLink.exe was not found.';
+  vscode.window.showInformationMessage(message);
+}
+
+async function configureJlinkDevice() {
+  const folder = getWorkspaceFolder();
+  if (!folder) {
+    return;
+  }
+
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const workspacePath = folder.uri.fsPath;
+  const detected = getConfiguredJlinkDevice(folder, getIocDeviceTokenFromWorkspace(workspacePath));
+  const current = getConfiguredJlinkDevice(folder, cfg.get('jlinkDevice', '')) || detected;
+  const input = await vscode.window.showInputBox({
+    title: 'J-Link Device',
+    prompt: 'Enter the J-Link device name, for example STM32F407VG',
+    value: current,
+    placeHolder: detected || 'STM32F407VG',
+    ignoreFocusOut: true
+  });
+
+  if (input === undefined) {
+    return;
+  }
+
+  const device = toJlinkDeviceName(input);
+  if (!device) {
+    vscode.window.showErrorMessage('STM32: J-Link device cannot be empty.');
+    return;
+  }
+
+  await cfg.update('jlinkDevice', device, vscode.ConfigurationTarget.Workspace);
+  await refreshManagedLaunchIfPresent();
+  if (toolsProvider) {
+    toolsProvider.refresh();
+  }
+  vscode.window.showInformationMessage(`STM32: J-Link device set to ${device}.`);
 }
 
 async function flashNow(variant) {
@@ -631,17 +1249,22 @@ async function flashNow(variant) {
     return;
   }
 
+  if (process.platform !== 'win32') {
+    vscode.window.showErrorMessage('STM32 Flash: this extension currently supports flashing on Windows only.');
+    return;
+  }
+
   const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
-  const cliPath = expandVars(cfg.get('cliPath', ''), folder).trim();
   const configuredFirmware = expandVars(cfg.get('firmwarePath', ''), folder).trim();
   const connectArgs = cfg.get('connectArgs', 'port=SWD');
   const extraArgs = cfg.get('extraArgs', '-v -rst');
   const codePage = cfg.get('codePage', '437').trim();
   const binAddress = cfg.get('binAddress', '0x08000000').trim();
   const preferHex = cfg.get('preferHex', false);
+  const probeType = getSelectedProbeType();
 
-  if (!cliPath || !fileExists(cliPath)) {
-    vscode.window.showErrorMessage('STM32 Flash: CLI path is invalid. Check setting stm32FlashNoDebug.cliPath.');
+  if (!/^\d+$/.test(codePage)) {
+    vscode.window.showErrorMessage('STM32 Flash: codePage must be numeric, for example 437 or 65001.');
     return;
   }
 
@@ -663,6 +1286,92 @@ async function flashNow(variant) {
     } else {
       vscode.window.showErrorMessage('STM32 Flash: firmware file not found. Set stm32FlashNoDebug.firmwarePath or build first.');
     }
+    return;
+  }
+
+  if (probeType === 'jlink') {
+    const { commanderPath } = getConfiguredJlinkPaths(folder);
+    if (!commanderPath || !fileExists(commanderPath)) {
+      vscode.window.showErrorMessage(`STM32 Flash: J-Link Commander not found. Check stm32FlashNoDebug.jlinkPath. Expected: ${commanderPath}`);
+      return;
+    }
+
+    const deviceToken = getIocDeviceTokenFromWorkspace(workspacePath);
+    const device = getConfiguredJlinkDevice(folder, deviceToken);
+    if (!device) {
+      vscode.window.showErrorMessage('STM32 Flash: cannot infer J-Link device from .ioc. Set stm32FlashNoDebug.jlinkDevice or use Set J-Link Device.');
+      return;
+    }
+
+    const scriptPath = writeJlinkFlashScript(workspacePath, device, firmware, binAddress);
+    const command = `chcp ${codePage}>nul && ${quoteCmdArg(commanderPath)} -CommanderScript ${quoteCmdArg(scriptPath)}`;
+    const terminal = getTerminal(workspacePath);
+    terminal.show(true);
+    terminal.sendText(command, true);
+    vscode.window.setStatusBarMessage(`STM32 Flash: J-Link started (${path.basename(firmware)})`, 3000);
+    return;
+  }
+
+  if (probeType === 'daplink') {
+    const iocPath = findIocFile(workspacePath);
+    if (!iocPath) {
+      vscode.window.showErrorMessage('STM32 Flash: no .ioc file found. DAPLink/OpenOCD needs the STM32 target config inferred from .ioc.');
+      return;
+    }
+
+    let familyToken = '';
+    try {
+      familyToken = normalizeDeviceToken(parseIocFile(iocPath)['Mcu.Family']);
+    } catch {
+      vscode.window.showErrorMessage('STM32 Flash: failed to parse .ioc for DAPLink/OpenOCD target config.');
+      return;
+    }
+
+    const openOcdPath = getOpenOcdPath(folder);
+    const interfaceCfg = getDaplinkInterfaceConfig(folder);
+    const targetCfg = getOpenOcdTargetByFamily(familyToken);
+    const openOcdCommand = buildDaplinkOpenOcdCommand(openOcdPath, interfaceCfg, targetCfg, firmware, binAddress);
+    const autoStartRtt = isAutoStartRttAfterDaplinkFlashEnabled();
+    const rttStatus = autoStartRtt ? getDaplinkRttAdapterStatus(folder) : '';
+    const rttCommand = autoStartRtt ? buildDaplinkRttAdapterCommand(folder) : '';
+    if (rttStatus) {
+      vscode.window.showWarningMessage(`STM32 Flash: RTT after DAPLink flash is enabled, but adapter will not start: ${rttStatus}.`);
+    }
+    if (autoStartRtt) {
+      disposeRttAdapterTerminal();
+    }
+    let markerPath = '';
+    if (rttCommand) {
+      markerPath = getDaplinkRttRestartMarkerPath(workspacePath);
+      try {
+        if (fileExists(markerPath)) {
+          fs.unlinkSync(markerPath);
+        }
+      } catch {
+        // Best effort: stale marker cleanup should not block flashing.
+      }
+      const rttTerminal = getRttAdapterTerminal(workspacePath);
+      rttTerminal.show(false);
+      rttTerminal.sendText(buildWaitForFileCommand(markerPath, rttCommand), true);
+    }
+    const command = rttCommand
+      ? `chcp ${codePage}>nul && ${openOcdCommand} && ${buildSignalFileCommand(markerPath)}`
+      : `chcp ${codePage}>nul && ${openOcdCommand}`;
+    const terminal = getTerminal(workspacePath);
+    terminal.show(true);
+    terminal.sendText(command, true);
+    vscode.window.setStatusBarMessage(
+      autoStartRtt
+        ? `STM32 Flash: DAPLink/OpenOCD started, RTT adapter will start after success (${path.basename(firmware)})`
+        : `STM32 Flash: DAPLink/OpenOCD started (${path.basename(firmware)})`,
+      3000
+    );
+    return;
+  }
+
+  const { cliPath, derivedCliPath } = getConfiguredCliPath(folder);
+  if (!cliPath || !fileExists(cliPath)) {
+    vscode.window.showErrorMessage(`STM32 Flash: CLI path is invalid. Check stm32FlashNoDebug.cubeProgrammerPath. Expected: ${derivedCliPath}`);
     return;
   }
 
@@ -734,7 +1443,7 @@ async function selectFlashVariant() {
   vscode.window.setStatusBarMessage(`STM32 Flash: variant set to ${pick.label}`, 2500);
 }
 
-async function selectDebugVariant() {
+async function selectDebugVariant(context) {
   const current = getSelectedDebugVariant();
   const pick = await vscode.window.showQuickPick(
     [
@@ -761,10 +1470,77 @@ async function selectDebugVariant() {
   }
 
   await setSelectedDebugVariant(pick.value);
+  await refreshManagedLaunchIfPresent(context);
   if (toolsProvider) {
     toolsProvider.refresh();
   }
-  vscode.window.setStatusBarMessage(`STM32 Debug: preferred variant set to ${pick.label}`, 2500);
+  vscode.window.setStatusBarMessage(`STM32 Debug: selected ${pick.label}`, 2500);
+}
+
+async function selectProbeType(context) {
+  const current = getSelectedProbeType();
+  const pick = await vscode.window.showQuickPick(
+    [
+      {
+        label: 'ST-Link',
+        description: 'Debug server: OpenOCD, flash via STM32CubeProgrammer',
+        picked: current === 'stlink',
+        value: 'stlink'
+      },
+      {
+        label: 'J-Link',
+        description: 'Debug server: J-Link GDB Server',
+        picked: current === 'jlink',
+        value: 'jlink'
+      },
+      {
+        label: 'DAPLink',
+        description: 'Debug/flash server: OpenOCD CMSIS-DAP',
+        picked: current === 'daplink',
+        value: 'daplink'
+      }
+    ],
+    {
+      placeHolder: 'Select probe for debug and flash options'
+    }
+  );
+
+  if (!pick) {
+    return;
+  }
+
+  await setSelectedProbeType(pick.value);
+  await refreshManagedLaunchIfPresent(context);
+  if (toolsProvider) {
+    toolsProvider.refresh();
+  }
+  updateStatusBarItems();
+  vscode.window.setStatusBarMessage(`STM32 Probe: selected ${pick.label}`, 2500);
+}
+
+async function toggleRttView(context) {
+  const enabled = !isRttViewEnabled();
+  await setRttViewEnabled(enabled);
+  await refreshManagedLaunchIfPresent(context);
+  if (toolsProvider) {
+    toolsProvider.refresh();
+  }
+  vscode.window.setStatusBarMessage(`STM32 RTT View: ${enabled ? 'enabled' : 'disabled'}`, 2500);
+}
+
+async function toggleAutoStartRttAfterFlash() {
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  const enabled = !isAutoStartRttAfterDaplinkFlashEnabled();
+  try {
+    await cfg.update('autoStartRttAfterDaplinkFlash', enabled, vscode.ConfigurationTarget.Global);
+  } catch (error) {
+    await extensionContext?.globalState.update(AUTO_START_RTT_STATE_KEY, enabled);
+    vscode.window.showWarningMessage(`STM32: VS Code settings did not accept autoStartRttAfterDaplinkFlash, saved in extension state instead. ${error.message}`);
+  }
+  if (toolsProvider) {
+    toolsProvider.refresh();
+  }
+  vscode.window.setStatusBarMessage(`STM32 RTT after DAPLink flash: ${enabled ? 'enabled' : 'disabled'}`, 2500);
 }
 
 class Stm32ToolsProvider {
@@ -784,6 +1560,21 @@ class Stm32ToolsProvider {
   getChildren() {
     const flashVariant = variantLabel(getSelectedFlashVariant());
     const debugVariant = variantLabel(getSelectedDebugVariant());
+    const probeType = probeTypeLabel(getSelectedProbeType());
+    const rttView = isRttViewEnabled() ? 'On' : 'Off';
+    const rttAfterFlash = isAutoStartRttAfterDaplinkFlashEnabled() ? 'On' : 'Off';
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    const { cubeProgrammerRoot, cliPath } = folder
+      ? getConfiguredCliPath(folder)
+      : { cubeProgrammerRoot: DEFAULT_CUBE_PROGRAMMER_PATH, cliPath: getCubeProgrammerCliPath(DEFAULT_CUBE_PROGRAMMER_PATH) };
+    const { jlinkRoot, gdbServerPath, commanderPath } = folder
+      ? getConfiguredJlinkPaths(folder)
+      : getConfiguredJlinkPaths({ uri: { fsPath: '' }, name: '' });
+    const jlinkDevice = folder
+      ? getConfiguredJlinkDevice(folder, getIocDeviceTokenFromWorkspace(folder.uri.fsPath))
+      : '';
+    const openOcdPath = folder ? getOpenOcdPath(folder) : DEFAULT_OPENOCD_PATH;
+    const daplinkInterfaceConfig = folder ? getDaplinkInterfaceConfig(folder) : DAPLINK_INTERFACE_CFG;
 
     const flashVariantItem = new vscode.TreeItem(`Flash Variant: ${flashVariant}`, vscode.TreeItemCollapsibleState.None);
     flashVariantItem.command = {
@@ -798,6 +1589,28 @@ class Stm32ToolsProvider {
       title: 'Select Debug Variant'
     };
     debugVariantItem.iconPath = new vscode.ThemeIcon('debug');
+
+    const probeTypeItem = new vscode.TreeItem(`Probe: ${probeType}`, vscode.TreeItemCollapsibleState.None);
+    probeTypeItem.command = {
+      command: 'stm32FlashNoDebug.selectProbeType',
+      title: 'Select Probe Type'
+    };
+    probeTypeItem.iconPath = new vscode.ThemeIcon('plug');
+
+    const rttViewItem = new vscode.TreeItem(`RTT View: ${rttView}`, vscode.TreeItemCollapsibleState.None);
+    rttViewItem.command = {
+      command: 'stm32FlashNoDebug.toggleRttView',
+      title: 'Toggle RTT View'
+    };
+    rttViewItem.iconPath = new vscode.ThemeIcon(isRttViewEnabled() ? 'eye' : 'eye-closed');
+
+    const rttAfterFlashItem = new vscode.TreeItem(`RTT After DAPLink Flash: ${rttAfterFlash}`, vscode.TreeItemCollapsibleState.None);
+    rttAfterFlashItem.command = {
+      command: 'stm32FlashNoDebug.toggleAutoStartRttAfterFlash',
+      title: 'Toggle RTT After DAPLink Flash'
+    };
+    rttAfterFlashItem.tooltip = 'When enabled, successful DAPLink/OpenOCD flashing starts the external RTT adapter.';
+    rttAfterFlashItem.iconPath = new vscode.ThemeIcon(isAutoStartRttAfterDaplinkFlashEnabled() ? 'radio-tower' : 'circle-slash');
 
     const generateItem = new vscode.TreeItem('Generate/Update launch.json', vscode.TreeItemCollapsibleState.None);
     generateItem.command = {
@@ -814,27 +1627,61 @@ class Stm32ToolsProvider {
     openItem.iconPath = new vscode.ThemeIcon('go-to-file');
 
     const pathItem = new vscode.TreeItem('Set CubeProgrammer Path', vscode.TreeItemCollapsibleState.None);
+    pathItem.description = path.basename(cubeProgrammerRoot);
+    pathItem.tooltip = `Install path: ${cubeProgrammerRoot}\nCLI: ${cliPath}`;
     pathItem.command = {
       command: 'stm32FlashNoDebug.configureCubeProgrammerPath',
       title: 'Set CubeProgrammer Path'
     };
     pathItem.iconPath = new vscode.ThemeIcon('settings-gear');
 
-    return [flashVariantItem, debugVariantItem, generateItem, openItem, pathItem];
+    const jlinkPathItem = new vscode.TreeItem('Set J-Link Path', vscode.TreeItemCollapsibleState.None);
+    jlinkPathItem.description = path.basename(jlinkRoot);
+    jlinkPathItem.tooltip = `Install path: ${jlinkRoot}\nGDB Server: ${gdbServerPath}\nCommander: ${commanderPath}`;
+    jlinkPathItem.command = {
+      command: 'stm32FlashNoDebug.configureJlinkPath',
+      title: 'Set J-Link Path'
+    };
+    jlinkPathItem.iconPath = new vscode.ThemeIcon('settings-gear');
+
+    const jlinkDeviceItem = new vscode.TreeItem(`J-Link Device: ${jlinkDevice || 'Unset'}`, vscode.TreeItemCollapsibleState.None);
+    jlinkDeviceItem.command = {
+      command: 'stm32FlashNoDebug.configureJlinkDevice',
+      title: 'Set J-Link Device'
+    };
+    jlinkDeviceItem.iconPath = new vscode.ThemeIcon('chip');
+
+    const openOcdItem = new vscode.TreeItem('DAPLink OpenOCD', vscode.TreeItemCollapsibleState.None);
+    openOcdItem.description = openOcdPath;
+    openOcdItem.tooltip = `OpenOCD: ${openOcdPath}\nInterface: ${daplinkInterfaceConfig}`;
+    openOcdItem.command = {
+      command: 'stm32FlashNoDebug.configureOpenOcdPath',
+      title: 'Set OpenOCD Path'
+    };
+    openOcdItem.iconPath = new vscode.ThemeIcon('settings-gear');
+
+    return [flashVariantItem, debugVariantItem, probeTypeItem, rttViewItem, rttAfterFlashItem, generateItem, openItem, pathItem, jlinkPathItem, jlinkDeviceItem, openOcdItem];
   }
 }
 
 function activate(context) {
+  extensionContext = context;
   const disposableDebug = vscode.commands.registerCommand('stm32FlashNoDebug.flashDebug', () => flashNow('debug'));
   const disposableRelease = vscode.commands.registerCommand('stm32FlashNoDebug.flashRelease', () => flashNow('release'));
   const disposableSelected = vscode.commands.registerCommand('stm32FlashNoDebug.flashSelected', flashSelected);
   const disposableSelectFlashVariant = vscode.commands.registerCommand('stm32FlashNoDebug.selectFlashVariant', selectFlashVariant);
   // Backward compatibility with old command id.
   const disposableSelectVariantCompat = vscode.commands.registerCommand('stm32FlashNoDebug.selectVariant', selectFlashVariant);
-  const disposableSelectDebugVariant = vscode.commands.registerCommand('stm32FlashNoDebug.selectDebugVariant', selectDebugVariant);
+  const disposableSelectDebugVariant = vscode.commands.registerCommand('stm32FlashNoDebug.selectDebugVariant', () => selectDebugVariant(context));
+  const disposableSelectProbeType = vscode.commands.registerCommand('stm32FlashNoDebug.selectProbeType', () => selectProbeType(context));
+  const disposableToggleRttView = vscode.commands.registerCommand('stm32FlashNoDebug.toggleRttView', () => toggleRttView(context));
+  const disposableToggleAutoStartRtt = vscode.commands.registerCommand('stm32FlashNoDebug.toggleAutoStartRttAfterFlash', toggleAutoStartRttAfterFlash);
   const disposableGenerateLaunch = vscode.commands.registerCommand('stm32FlashNoDebug.generateLaunchJson', () => ensureCortexLaunchForWorkspace(context, { silent: false }));
   const disposableOpenLaunch = vscode.commands.registerCommand('stm32FlashNoDebug.openLaunchJson', openWorkspaceLaunchJson);
   const disposableConfigureCube = vscode.commands.registerCommand('stm32FlashNoDebug.configureCubeProgrammerPath', configureCubeProgrammerPath);
+  const disposableConfigureOpenOcd = vscode.commands.registerCommand('stm32FlashNoDebug.configureOpenOcdPath', configureOpenOcdPath);
+  const disposableConfigureJlink = vscode.commands.registerCommand('stm32FlashNoDebug.configureJlinkPath', configureJlinkPath);
+  const disposableConfigureJlinkDevice = vscode.commands.registerCommand('stm32FlashNoDebug.configureJlinkDevice', configureJlinkDevice);
 
   context.subscriptions.push(
     disposableDebug,
@@ -843,9 +1690,15 @@ function activate(context) {
     disposableSelectFlashVariant,
     disposableSelectVariantCompat,
     disposableSelectDebugVariant,
+    disposableSelectProbeType,
+    disposableToggleRttView,
+    disposableToggleAutoStartRtt,
     disposableGenerateLaunch,
     disposableOpenLaunch,
-    disposableConfigureCube
+    disposableConfigureCube,
+    disposableConfigureOpenOcd,
+    disposableConfigureJlink,
+    disposableConfigureJlinkDevice
   );
 
   flashStatusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 101);
@@ -861,7 +1714,16 @@ function activate(context) {
     if (
       event.affectsConfiguration(`${EXTENSION_ID}.selectedVariant`) ||
       event.affectsConfiguration(`${EXTENSION_ID}.flashVariant`) ||
-      event.affectsConfiguration(`${EXTENSION_ID}.debugVariant`)
+      event.affectsConfiguration(`${EXTENSION_ID}.debugVariant`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.probeType`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.enableRttView`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.autoStartRttAfterDaplinkFlash`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.cubeProgrammerPath`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.jlinkPath`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.jlinkDevice`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.openOcdPath`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.daplinkInterfaceConfig`) ||
+      event.affectsConfiguration(`${EXTENSION_ID}.cliPath`)
     ) {
       updateStatusBarItems();
       if (toolsProvider) {
@@ -874,18 +1736,23 @@ function activate(context) {
   updateStatusBarItems();
   vscode.window.setStatusBarMessage('STM32 Flash No Debug: status bar controls ready', 2500);
 
-  ensureCortexLaunchForWorkspace(context, { silent: true }).catch(() => {
-    // Keep extension startup resilient.
-  });
+  const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
+  if (cfg.get('autoGenerateLaunchOnStartup', false)) {
+    ensureCortexLaunchForWorkspace(context, { silent: true }).catch(() => {
+      // Keep extension startup resilient.
+    });
+  }
 }
 
 function deactivate() {
+  extensionContext = undefined;
   flashStatusItem = undefined;
   toolsProvider = undefined;
   if (flashTerminal) {
     flashTerminal.dispose();
     flashTerminal = undefined;
   }
+  disposeRttAdapterTerminal();
 }
 
 module.exports = {
