@@ -13,19 +13,7 @@ const DEFAULT_OPENOCD_PATH = 'openocd';
 const DAPLINK_INTERFACE_CFG = 'interface/cmsis-dap.cfg';
 const DEFAULT_RTT_BRIDGE_SCRIPT = '';
 const AUTO_START_RTT_STATE_KEY = `${MANAGED_BY}.autoStartRttAfterDaplinkFlash`;
-const BUILD_ARTIFACT_EXTENSIONS = new Set(['.elf', '.hex', '.bin', '.map', '.axf', '.out', '.srec', '.uf2', '.dwarf', '.debug', '.pdb']);
 const BUILD_INTERMEDIATE_EXTENSIONS = new Set(['.o', '.obj', '.d', '.dep', '.a', '.lib', '.rsp', '.i', '.ii', '.gcda', '.gcno']);
-const BUILD_INTERMEDIATE_DIRECTORIES = new Set(['CMakeFiles', '.cmake', '.cache', 'Testing', '_deps']);
-const BUILD_INTERMEDIATE_FILE_NAMES = new Set([
-  '.ninja_deps',
-  '.ninja_log',
-  'build.ninja',
-  'CMakeCache.txt',
-  'cmake_install.cmake',
-  'Makefile',
-  'rules.ninja',
-  'install_manifest.txt'
-]);
 
 let flashTerminal;
 let rttAdapterTerminal;
@@ -507,11 +495,7 @@ function findIntermediateBuildEntries(buildRoot) {
         continue;
       }
       if (child.isDirectory()) {
-        if (BUILD_INTERMEDIATE_DIRECTORIES.has(child.name)) {
-          entries.push({ path: childPath, type: 'directory', size: getPathSize(childPath) });
-        } else {
-          stack.push(childPath);
-        }
+        stack.push(childPath);
         continue;
       }
       if (!child.isFile()) {
@@ -519,10 +503,7 @@ function findIntermediateBuildEntries(buildRoot) {
       }
 
       const ext = path.extname(child.name).toLowerCase();
-      if (
-        !BUILD_ARTIFACT_EXTENSIONS.has(ext) &&
-        (BUILD_INTERMEDIATE_FILE_NAMES.has(child.name) || BUILD_INTERMEDIATE_EXTENSIONS.has(ext))
-      ) {
+      if (BUILD_INTERMEDIATE_EXTENSIONS.has(ext)) {
         entries.push({ path: childPath, type: 'file', size: getPathSize(childPath) });
       }
     }
@@ -530,31 +511,6 @@ function findIntermediateBuildEntries(buildRoot) {
 
   return entries;
 }
-
-function removeEmptyBuildDirectories(directory) {
-  let children;
-  try {
-    children = fs.readdirSync(directory, { withFileTypes: true });
-  } catch {
-    return;
-  }
-
-  for (const child of children) {
-    if (!child.isDirectory() || child.isSymbolicLink()) {
-      continue;
-    }
-    const childPath = path.join(directory, child.name);
-    removeEmptyBuildDirectories(childPath);
-    try {
-      if (fs.readdirSync(childPath).length === 0) {
-        fs.rmdirSync(childPath);
-      }
-    } catch {
-      // A concurrently-created file or an inaccessible directory is left untouched.
-    }
-  }
-}
-
 function findNewestByExt(rootDir, extList) {
   const candidates = [];
   const stack = [rootDir];
@@ -1236,7 +1192,7 @@ async function cleanIntermediateFiles() {
 
   const totalSize = entries.reduce((total, entry) => total + entry.size, 0);
   const confirmation = await vscode.window.showWarningMessage(
-    `STM32：将删除 ${entries.length} 项中间文件，预计释放 ${formatFileSize(totalSize)}。会保留烧录和调试产物（.elf、.hex、.bin、.map 等）。`,
+    `STM32：将删除 ${entries.length} 项编译中间文件，预计释放 ${formatFileSize(totalSize)}。会保留 CMake/Ninja 配置及烧录和调试产物。`,
     { modal: true },
     '清理中间文件'
   );
@@ -1260,7 +1216,6 @@ async function cleanIntermediateFiles() {
     }
   }
 
-  removeEmptyBuildDirectories(buildRoot);
   if (deletedCount === 0) {
     vscode.window.showWarningMessage('STM32：没有中间文件被删除，可能正在被其他程序占用。');
     return;
@@ -1800,8 +1755,8 @@ class Stm32ToolsProvider {
     openItem.iconPath = new vscode.ThemeIcon('go-to-file');
 
     const cleanItem = new vscode.TreeItem('清理中间文件', vscode.TreeItemCollapsibleState.None);
-    cleanItem.description = '保留固件和调试文件';
-    cleanItem.tooltip = '删除 build 目录中的 CMake/Ninja 缓存、对象文件和依赖文件，保留 .elf、.hex、.bin、.map 等烧录和调试产物。';
+    cleanItem.description = '保留 CMake/Ninja 配置';
+    cleanItem.tooltip = '仅删除 build 目录中的对象、依赖和静态库等编译中间文件，保留 CMake/Ninja 配置及烧录和调试产物。';
     cleanItem.command = {
       command: 'stm32FlashNoDebug.cleanIntermediateFiles',
       title: '清理中间文件'

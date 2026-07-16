@@ -12,7 +12,7 @@
 - 命令：`STM32: 开关 RTT 视图`
 - 命令：`STM32: 生成/更新 Cortex launch.json`
 - 命令：`STM32: 打开 launch.json`
-- 命令：`STM32: 清理中间文件`（保留 `.elf`、`.hex`、`.bin`、`.map` 等烧录和调试产物）
+- 命令：`STM32: 清理中间文件`（仅删除 `.o`、`.d`、`.obj`、`.a` 等编译中间文件，保留 CMake/Ninja 配置及烧录和调试产物）
 - 命令：`STM32: 设置 STM32CubeProgrammer 路径`
 - 命令：`STM32: 设置 OpenOCD 路径`
 - 命令：`STM32: 设置 SEGGER J-Link 路径`
