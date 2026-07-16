@@ -13,6 +13,19 @@ const DEFAULT_OPENOCD_PATH = 'openocd';
 const DAPLINK_INTERFACE_CFG = 'interface/cmsis-dap.cfg';
 const DEFAULT_RTT_BRIDGE_SCRIPT = '';
 const AUTO_START_RTT_STATE_KEY = `${MANAGED_BY}.autoStartRttAfterDaplinkFlash`;
+const BUILD_ARTIFACT_EXTENSIONS = new Set(['.elf', '.hex', '.bin', '.map', '.axf', '.out', '.srec', '.uf2', '.dwarf', '.debug', '.pdb']);
+const BUILD_INTERMEDIATE_EXTENSIONS = new Set(['.o', '.obj', '.d', '.dep', '.a', '.lib', '.rsp', '.i', '.ii', '.gcda', '.gcno']);
+const BUILD_INTERMEDIATE_DIRECTORIES = new Set(['CMakeFiles', '.cmake', '.cache', 'Testing', '_deps']);
+const BUILD_INTERMEDIATE_FILE_NAMES = new Set([
+  '.ninja_deps',
+  '.ninja_log',
+  'build.ninja',
+  'CMakeCache.txt',
+  'cmake_install.cmake',
+  'Makefile',
+  'rules.ninja',
+  'install_manifest.txt'
+]);
 
 let flashTerminal;
 let rttAdapterTerminal;
@@ -34,6 +47,10 @@ function normalizeProbeType(value) {
 
 function variantLabel(variant) {
   return variant === 'release' ? 'Release' : 'Debug';
+}
+
+function onOffLabel(value) {
+  return value ? '开' : '关';
 }
 
 function probeTypeLabel(probeType) {
@@ -111,8 +128,8 @@ function updateStatusBarItems() {
   const probeType = probeTypeLabel(getSelectedProbeType());
 
   if (flashStatusItem) {
-    flashStatusItem.text = '$(rocket) STM32 Flash';
-    flashStatusItem.tooltip = `Flash firmware (current variant: ${label}, probe: ${probeType})`;
+    flashStatusItem.text = '$(rocket) STM32 烧录';
+    flashStatusItem.tooltip = `烧录固件（当前版本：${label}，烧录器：${probeType}）`;
   }
 }
 
@@ -258,7 +275,7 @@ function buildDaplinkRttAdapterCommand(workspaceFolder) {
   if (!target) {
     return '';
   }
-  const frequency = cfg.get('rttPyocdFrequency', '4000000');
+  const frequency = cfg.get('rttPyocdFrequency', '1000000');
   const connect = cfg.get('rttPyocdConnect', 'attach');
   const adapterPort = cfg.get('rttAdapterPort', 51001);
   const extraArgs = splitArgs(cfg.get('rttAdapterExtraArgs', ''));
@@ -284,10 +301,10 @@ function buildDaplinkRttAdapterCommand(workspaceFolder) {
 function getDaplinkRttAdapterStatus(workspaceFolder) {
   const script = getRttBridgeScript(workspaceFolder);
   if (!script) {
-    return 'set stm32FlashNoDebug.rttBridgeScript';
+    return '请设置 stm32FlashNoDebug.rttBridgeScript';
   }
   if (!fileExists(script)) {
-    return `RTT bridge script not found: ${script}`;
+    return `未找到 RTT bridge 脚本：${script}`;
   }
 
   const workspacePath = workspaceFolder?.uri?.fsPath || '';
@@ -297,7 +314,7 @@ function getDaplinkRttAdapterStatus(workspaceFolder) {
     : '';
   const target = cfg.get('rttPyocdTarget', '') || inferredTarget;
   if (!target) {
-    return 'set stm32FlashNoDebug.rttPyocdTarget or provide a valid .ioc';
+    return '请设置 stm32FlashNoDebug.rttPyocdTarget，或提供有效的 .ioc 文件';
   }
   return '';
 }
@@ -408,7 +425,7 @@ function getWorkspaceFolder(options = {}) {
   const folder = vscode.workspace.workspaceFolders?.[0];
   if (!folder) {
     if (showError) {
-      vscode.window.showErrorMessage('STM32 Flash: open a folder/workspace first.');
+      vscode.window.showErrorMessage('STM32 烧录：请先打开文件夹或工作区。');
     }
     return undefined;
   }
@@ -434,6 +451,107 @@ function dirExists(p) {
 function ensureDir(p) {
   if (!dirExists(p)) {
     fs.mkdirSync(p, { recursive: true });
+  }
+}
+
+function formatFileSize(bytes) {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  const units = ['KB', 'MB', 'GB'];
+  let value = bytes / 1024;
+  let unitIndex = 0;
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+  return `${value.toFixed(value >= 10 ? 0 : 1)} ${units[unitIndex]}`;
+}
+
+function getPathSize(targetPath) {
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      return 0;
+    }
+    if (stat.isFile()) {
+      return stat.size;
+    }
+    if (!stat.isDirectory()) {
+      return 0;
+    }
+
+    return fs.readdirSync(targetPath, { withFileTypes: true })
+      .reduce((total, entry) => total + getPathSize(path.join(targetPath, entry.name)), 0);
+  } catch {
+    return 0;
+  }
+}
+
+function findIntermediateBuildEntries(buildRoot) {
+  const entries = [];
+  const stack = [buildRoot];
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let children;
+    try {
+      children = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const child of children) {
+      const childPath = path.join(current, child.name);
+      if (child.isSymbolicLink()) {
+        continue;
+      }
+      if (child.isDirectory()) {
+        if (BUILD_INTERMEDIATE_DIRECTORIES.has(child.name)) {
+          entries.push({ path: childPath, type: 'directory', size: getPathSize(childPath) });
+        } else {
+          stack.push(childPath);
+        }
+        continue;
+      }
+      if (!child.isFile()) {
+        continue;
+      }
+
+      const ext = path.extname(child.name).toLowerCase();
+      if (
+        !BUILD_ARTIFACT_EXTENSIONS.has(ext) &&
+        (BUILD_INTERMEDIATE_FILE_NAMES.has(child.name) || BUILD_INTERMEDIATE_EXTENSIONS.has(ext))
+      ) {
+        entries.push({ path: childPath, type: 'file', size: getPathSize(childPath) });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function removeEmptyBuildDirectories(directory) {
+  let children;
+  try {
+    children = fs.readdirSync(directory, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const child of children) {
+    if (!child.isDirectory() || child.isSymbolicLink()) {
+      continue;
+    }
+    const childPath = path.join(directory, child.name);
+    removeEmptyBuildDirectories(childPath);
+    try {
+      if (fs.readdirSync(childPath).length === 0) {
+        fs.rmdirSync(childPath);
+      }
+    } catch {
+      // A concurrently-created file or an inaccessible directory is left untouched.
+    }
   }
 }
 
@@ -586,7 +704,7 @@ function detectFirmwareInVariant(workspacePath, variant, preferHex) {
 function getTerminal(cwd) {
   if (!flashTerminal || flashTerminal.exitStatus) {
     flashTerminal = vscode.window.createTerminal({
-      name: 'STM32 Flash',
+      name: 'STM32 烧录',
       cwd,
       shellPath: 'C:\\Windows\\System32\\cmd.exe',
       shellArgs: ['/d', '/k']
@@ -605,7 +723,7 @@ function disposeRttAdapterTerminal() {
 function getRttAdapterTerminal(cwd) {
   if (!rttAdapterTerminal || rttAdapterTerminal.exitStatus) {
     rttAdapterTerminal = vscode.window.createTerminal({
-      name: 'STM32 RTT Adapter',
+      name: 'STM32 RTT 适配器',
       cwd,
       shellPath: 'C:\\Windows\\System32\\cmd.exe',
       shellArgs: ['/d', '/k']
@@ -624,9 +742,10 @@ function buildSignalFileCommand(markerPath) {
   return `type nul > ${quoteCmdArg(markerPath)}`;
 }
 
-function buildWaitForFileCommand(markerPath, nextCommand) {
+function buildWaitForFileCommand(markerPath, delayMs, nextCommand) {
   const escapedMarker = markerPath.replace(/'/g, "''");
-  const wait = `powershell -NoProfile -ExecutionPolicy Bypass -Command "while (!(Test-Path -LiteralPath '${escapedMarker}')) { Start-Sleep -Milliseconds 300 }"`;
+  const safeDelayMs = Math.max(0, Number(delayMs) || 0);
+  const wait = `powershell -NoProfile -ExecutionPolicy Bypass -Command "while (!(Test-Path -LiteralPath '${escapedMarker}')) { Start-Sleep -Milliseconds 300 }; Start-Sleep -Milliseconds ${safeDelayMs}"`;
   return `${wait} && del ${quoteCmdArg(markerPath)} >nul 2>nul & ${nextCommand}`;
 }
 
@@ -1005,7 +1124,7 @@ async function ensureCortexLaunchForWorkspace(context, options = {}) {
 
   if (!iocPath) {
     if (!silent) {
-      vscode.window.showWarningMessage('STM32: no .ioc file found in workspace. Skipped Cortex launch generation.');
+      vscode.window.showWarningMessage('STM32：工作区中未找到 .ioc 文件，已跳过 Cortex 调试配置生成。');
     }
     return false;
   }
@@ -1015,7 +1134,7 @@ async function ensureCortexLaunchForWorkspace(context, options = {}) {
     iocMap = parseIocFile(iocPath);
   } catch {
     if (!silent) {
-      vscode.window.showErrorMessage('STM32: failed to parse .ioc file.');
+      vscode.window.showErrorMessage('STM32：解析 .ioc 文件失败。');
     }
     return false;
   }
@@ -1057,7 +1176,7 @@ async function ensureCortexLaunchForWorkspace(context, options = {}) {
     launchData = readLaunchJson(launchPath);
   } catch (error) {
     if (!silent) {
-      vscode.window.showErrorMessage(`STM32: ${error.message}. Existing launch.json was not changed.`);
+      vscode.window.showErrorMessage(`STM32：${error.message}。现有 launch.json 未被修改。`);
     }
     return false;
   }
@@ -1067,10 +1186,10 @@ async function ensureCortexLaunchForWorkspace(context, options = {}) {
   if (previousText !== nextText) {
     fs.writeFileSync(launchPath, nextText, 'utf8');
     if (!silent) {
-      vscode.window.showInformationMessage(`STM32: launch.json updated with Cortex-Debug ${probeTypeLabel(probeType)} ${variantLabel(selectedDebugVariant)} configuration.`);
+      vscode.window.showInformationMessage(`STM32：已更新 launch.json，写入 Cortex-Debug ${probeTypeLabel(probeType)} ${variantLabel(selectedDebugVariant)} 配置。`);
     }
   } else if (!silent) {
-    vscode.window.showInformationMessage('STM32: Cortex-Debug configurations are already up to date.');
+    vscode.window.showInformationMessage('STM32：Cortex-Debug 配置已是最新。');
   }
 
   if (context) {
@@ -1097,6 +1216,59 @@ async function openWorkspaceLaunchJson() {
   }
 }
 
+async function cleanIntermediateFiles() {
+  const folder = getWorkspaceFolder();
+  if (!folder) {
+    return;
+  }
+
+  const buildRoot = path.join(folder.uri.fsPath, 'build');
+  if (!dirExists(buildRoot)) {
+    vscode.window.showInformationMessage('STM32：未找到 build 目录，无需清理中间文件。');
+    return;
+  }
+
+  const entries = findIntermediateBuildEntries(buildRoot);
+  if (entries.length === 0) {
+    vscode.window.showInformationMessage('STM32：未找到可清理的中间文件。');
+    return;
+  }
+
+  const totalSize = entries.reduce((total, entry) => total + entry.size, 0);
+  const confirmation = await vscode.window.showWarningMessage(
+    `STM32：将删除 ${entries.length} 项中间文件，预计释放 ${formatFileSize(totalSize)}。会保留烧录和调试产物（.elf、.hex、.bin、.map 等）。`,
+    { modal: true },
+    '清理中间文件'
+  );
+  if (confirmation !== '清理中间文件') {
+    return;
+  }
+
+  let deletedCount = 0;
+  let releasedBytes = 0;
+  for (const entry of entries) {
+    try {
+      if (entry.type === 'directory') {
+        fs.rmSync(entry.path, { recursive: true, force: true });
+      } else {
+        fs.unlinkSync(entry.path);
+      }
+      deletedCount += 1;
+      releasedBytes += entry.size;
+    } catch {
+      // Continue with the remaining entries and report the actual deletion count.
+    }
+  }
+
+  removeEmptyBuildDirectories(buildRoot);
+  if (deletedCount === 0) {
+    vscode.window.showWarningMessage('STM32：没有中间文件被删除，可能正在被其他程序占用。');
+    return;
+  }
+
+  vscode.window.showInformationMessage(`STM32：已清理 ${deletedCount} 项中间文件，释放 ${formatFileSize(releasedBytes)}。`);
+}
+
 async function configureCubeProgrammerPath() {
   const folder = getWorkspaceFolder();
   if (!folder) {
@@ -1106,8 +1278,8 @@ async function configureCubeProgrammerPath() {
   const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
   const current = getCubeProgrammerRoot(folder);
   const input = await vscode.window.showInputBox({
-    title: 'STM32CubeProgrammer Path',
-    prompt: 'Enter STM32CubeProgrammer installation directory',
+    title: 'STM32CubeProgrammer 路径',
+    prompt: '请输入 STM32CubeProgrammer 安装目录',
     value: current,
     ignoreFocusOut: true
   });
@@ -1118,7 +1290,7 @@ async function configureCubeProgrammerPath() {
 
   const cubeProgrammerRoot = input.trim();
   if (!cubeProgrammerRoot) {
-    vscode.window.showErrorMessage('STM32: CubeProgrammer path cannot be empty.');
+    vscode.window.showErrorMessage('STM32：CubeProgrammer 路径不能为空。');
     return;
   }
 
@@ -1131,8 +1303,8 @@ async function configureCubeProgrammerPath() {
   }
 
   const message = fileExists(cliPath)
-    ? 'STM32: global CubeProgrammer path and CLI path updated. You can regenerate launch.json now.'
-    : 'STM32: global CubeProgrammer path updated, but STM32_Programmer_CLI.exe was not found under bin.';
+    ? 'STM32：已更新全局 CubeProgrammer 路径和 CLI 路径。现在可以重新生成 launch.json。'
+    : 'STM32：已更新全局 CubeProgrammer 路径，但未在 bin 目录下找到 STM32_Programmer_CLI.exe。';
   vscode.window.showInformationMessage(message);
 }
 
@@ -1145,8 +1317,8 @@ async function configureOpenOcdPath() {
   const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
   const current = getOpenOcdPath(folder);
   const input = await vscode.window.showInputBox({
-    title: 'OpenOCD Path',
-    prompt: 'Enter openocd command name or full path to openocd.exe',
+    title: 'OpenOCD 路径',
+    prompt: '请输入 openocd 命令名或 openocd.exe 的完整路径',
     value: current,
     ignoreFocusOut: true
   });
@@ -1157,7 +1329,7 @@ async function configureOpenOcdPath() {
 
   const openOcdPath = input.trim();
   if (!openOcdPath) {
-    vscode.window.showErrorMessage('STM32: OpenOCD path cannot be empty.');
+    vscode.window.showErrorMessage('STM32：OpenOCD 路径不能为空。');
     return;
   }
 
@@ -1166,7 +1338,7 @@ async function configureOpenOcdPath() {
   if (toolsProvider) {
     toolsProvider.refresh();
   }
-  vscode.window.showInformationMessage('STM32: global OpenOCD path updated. launch.json was refreshed if present.');
+  vscode.window.showInformationMessage('STM32：已更新全局 OpenOCD 路径。如存在 launch.json，已尝试刷新。');
 }
 
 async function configureJlinkPath() {
@@ -1178,8 +1350,8 @@ async function configureJlinkPath() {
   const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
   const current = getJlinkRoot(folder);
   const input = await vscode.window.showInputBox({
-    title: 'SEGGER J-Link Path',
-    prompt: 'Enter SEGGER J-Link installation directory',
+    title: 'SEGGER J-Link 路径',
+    prompt: '请输入 SEGGER J-Link 安装目录',
     value: current,
     ignoreFocusOut: true
   });
@@ -1190,7 +1362,7 @@ async function configureJlinkPath() {
 
   const jlinkRoot = input.trim();
   if (!jlinkRoot) {
-    vscode.window.showErrorMessage('STM32: J-Link path cannot be empty.');
+    vscode.window.showErrorMessage('STM32：J-Link 路径不能为空。');
     return;
   }
 
@@ -1202,8 +1374,8 @@ async function configureJlinkPath() {
 
   const { gdbServerPath, commanderPath } = getConfiguredJlinkPaths(folder);
   const message = fileExists(gdbServerPath) && fileExists(commanderPath)
-    ? 'STM32: global J-Link path updated. launch.json was refreshed if present.'
-    : 'STM32: global J-Link path updated, but JLinkGDBServerCL.exe or JLink.exe was not found.';
+    ? 'STM32：已更新全局 J-Link 路径。如存在 launch.json，已尝试刷新。'
+    : 'STM32：已更新全局 J-Link 路径，但未找到 JLinkGDBServerCL.exe 或 JLink.exe。';
   vscode.window.showInformationMessage(message);
 }
 
@@ -1218,8 +1390,8 @@ async function configureJlinkDevice() {
   const detected = getConfiguredJlinkDevice(folder, getIocDeviceTokenFromWorkspace(workspacePath));
   const current = getConfiguredJlinkDevice(folder, cfg.get('jlinkDevice', '')) || detected;
   const input = await vscode.window.showInputBox({
-    title: 'J-Link Device',
-    prompt: 'Enter the J-Link device name, for example STM32F407VG',
+    title: 'J-Link 芯片型号',
+    prompt: '请输入 J-Link 芯片型号，例如 STM32F407VG',
     value: current,
     placeHolder: detected || 'STM32F407VG',
     ignoreFocusOut: true
@@ -1231,7 +1403,7 @@ async function configureJlinkDevice() {
 
   const device = toJlinkDeviceName(input);
   if (!device) {
-    vscode.window.showErrorMessage('STM32: J-Link device cannot be empty.');
+    vscode.window.showErrorMessage('STM32：J-Link 芯片型号不能为空。');
     return;
   }
 
@@ -1240,7 +1412,7 @@ async function configureJlinkDevice() {
   if (toolsProvider) {
     toolsProvider.refresh();
   }
-  vscode.window.showInformationMessage(`STM32: J-Link device set to ${device}.`);
+  vscode.window.showInformationMessage(`STM32：J-Link 芯片型号已设置为 ${device}。`);
 }
 
 async function flashNow(variant) {
@@ -1250,7 +1422,7 @@ async function flashNow(variant) {
   }
 
   if (process.platform !== 'win32') {
-    vscode.window.showErrorMessage('STM32 Flash: this extension currently supports flashing on Windows only.');
+    vscode.window.showErrorMessage('STM32 烧录：当前扩展仅支持在 Windows 上烧录。');
     return;
   }
 
@@ -1264,7 +1436,7 @@ async function flashNow(variant) {
   const probeType = getSelectedProbeType();
 
   if (!/^\d+$/.test(codePage)) {
-    vscode.window.showErrorMessage('STM32 Flash: codePage must be numeric, for example 437 or 65001.');
+    vscode.window.showErrorMessage('STM32 烧录：codePage 必须是数字，例如 437 或 65001。');
     return;
   }
 
@@ -1282,9 +1454,9 @@ async function flashNow(variant) {
   if (!firmware || !fileExists(firmware)) {
     if (variant === 'debug' || variant === 'release') {
       const label = variant === 'release' ? 'Release' : 'Debug';
-      vscode.window.showErrorMessage(`STM32 Flash: ${label} firmware not found. Build ${label} first or set stm32FlashNoDebug.firmwarePath.`);
+      vscode.window.showErrorMessage(`STM32 烧录：未找到 ${label} 固件。请先构建 ${label}，或设置 stm32FlashNoDebug.firmwarePath。`);
     } else {
-      vscode.window.showErrorMessage('STM32 Flash: firmware file not found. Set stm32FlashNoDebug.firmwarePath or build first.');
+      vscode.window.showErrorMessage('STM32 烧录：未找到固件文件。请设置 stm32FlashNoDebug.firmwarePath 或先构建工程。');
     }
     return;
   }
@@ -1292,14 +1464,14 @@ async function flashNow(variant) {
   if (probeType === 'jlink') {
     const { commanderPath } = getConfiguredJlinkPaths(folder);
     if (!commanderPath || !fileExists(commanderPath)) {
-      vscode.window.showErrorMessage(`STM32 Flash: J-Link Commander not found. Check stm32FlashNoDebug.jlinkPath. Expected: ${commanderPath}`);
+      vscode.window.showErrorMessage(`STM32 烧录：未找到 J-Link Commander。请检查 stm32FlashNoDebug.jlinkPath。期望路径：${commanderPath}`);
       return;
     }
 
     const deviceToken = getIocDeviceTokenFromWorkspace(workspacePath);
     const device = getConfiguredJlinkDevice(folder, deviceToken);
     if (!device) {
-      vscode.window.showErrorMessage('STM32 Flash: cannot infer J-Link device from .ioc. Set stm32FlashNoDebug.jlinkDevice or use Set J-Link Device.');
+      vscode.window.showErrorMessage('STM32 烧录：无法从 .ioc 推导 J-Link 芯片型号。请设置 stm32FlashNoDebug.jlinkDevice 或使用“设置 J-Link 芯片型号”。');
       return;
     }
 
@@ -1308,14 +1480,14 @@ async function flashNow(variant) {
     const terminal = getTerminal(workspacePath);
     terminal.show(true);
     terminal.sendText(command, true);
-    vscode.window.setStatusBarMessage(`STM32 Flash: J-Link started (${path.basename(firmware)})`, 3000);
+    vscode.window.setStatusBarMessage(`STM32 烧录：J-Link 已启动（${path.basename(firmware)}）`, 3000);
     return;
   }
 
   if (probeType === 'daplink') {
     const iocPath = findIocFile(workspacePath);
     if (!iocPath) {
-      vscode.window.showErrorMessage('STM32 Flash: no .ioc file found. DAPLink/OpenOCD needs the STM32 target config inferred from .ioc.');
+      vscode.window.showErrorMessage('STM32 烧录：未找到 .ioc 文件。DAPLink/OpenOCD 需要从 .ioc 推导 STM32 target 配置。');
       return;
     }
 
@@ -1323,7 +1495,7 @@ async function flashNow(variant) {
     try {
       familyToken = normalizeDeviceToken(parseIocFile(iocPath)['Mcu.Family']);
     } catch {
-      vscode.window.showErrorMessage('STM32 Flash: failed to parse .ioc for DAPLink/OpenOCD target config.');
+      vscode.window.showErrorMessage('STM32 烧录：解析 .ioc 失败，无法生成 DAPLink/OpenOCD target 配置。');
       return;
     }
 
@@ -1335,7 +1507,7 @@ async function flashNow(variant) {
     const rttStatus = autoStartRtt ? getDaplinkRttAdapterStatus(folder) : '';
     const rttCommand = autoStartRtt ? buildDaplinkRttAdapterCommand(folder) : '';
     if (rttStatus) {
-      vscode.window.showWarningMessage(`STM32 Flash: RTT after DAPLink flash is enabled, but adapter will not start: ${rttStatus}.`);
+      vscode.window.showWarningMessage(`STM32 烧录：已开启 DAPLink 烧录后启动 RTT，但适配器不会启动：${rttStatus}。`);
     }
     if (autoStartRtt) {
       disposeRttAdapterTerminal();
@@ -1351,8 +1523,9 @@ async function flashNow(variant) {
         // Best effort: stale marker cleanup should not block flashing.
       }
       const rttTerminal = getRttAdapterTerminal(workspacePath);
+      const rttRestartDelayMs = cfg.get('rttRestartDelayMs', 1500);
       rttTerminal.show(false);
-      rttTerminal.sendText(buildWaitForFileCommand(markerPath, rttCommand), true);
+      rttTerminal.sendText(buildWaitForFileCommand(markerPath, rttRestartDelayMs, rttCommand), true);
     }
     const command = rttCommand
       ? `chcp ${codePage}>nul && ${openOcdCommand} && ${buildSignalFileCommand(markerPath)}`
@@ -1362,8 +1535,8 @@ async function flashNow(variant) {
     terminal.sendText(command, true);
     vscode.window.setStatusBarMessage(
       autoStartRtt
-        ? `STM32 Flash: DAPLink/OpenOCD started, RTT adapter will start after success (${path.basename(firmware)})`
-        : `STM32 Flash: DAPLink/OpenOCD started (${path.basename(firmware)})`,
+        ? `STM32 烧录：DAPLink/OpenOCD 已启动，成功后将启动 RTT 适配器（${path.basename(firmware)}）`
+        : `STM32 烧录：DAPLink/OpenOCD 已启动（${path.basename(firmware)}）`,
       3000
     );
     return;
@@ -1371,7 +1544,7 @@ async function flashNow(variant) {
 
   const { cliPath, derivedCliPath } = getConfiguredCliPath(folder);
   if (!cliPath || !fileExists(cliPath)) {
-    vscode.window.showErrorMessage(`STM32 Flash: CLI path is invalid. Check stm32FlashNoDebug.cubeProgrammerPath. Expected: ${derivedCliPath}`);
+    vscode.window.showErrorMessage(`STM32 烧录：CLI 路径无效。请检查 stm32FlashNoDebug.cubeProgrammerPath。期望路径：${derivedCliPath}`);
     return;
   }
 
@@ -1382,7 +1555,7 @@ async function flashNow(variant) {
 
   const connectTokens = splitArgs(connectArgs);
   if (connectTokens.length === 0) {
-    vscode.window.showErrorMessage('STM32 Flash: connectArgs cannot be empty.');
+    vscode.window.showErrorMessage('STM32 烧录：connectArgs 不能为空。');
     return;
   }
 
@@ -1402,7 +1575,7 @@ async function flashNow(variant) {
   terminal.show(true);
   terminal.sendText(command, true);
 
-  vscode.window.setStatusBarMessage(`STM32 Flash: started (${path.basename(firmware)})`, 3000);
+  vscode.window.setStatusBarMessage(`STM32 烧录：已启动（${path.basename(firmware)}）`, 3000);
 }
 
 async function flashSelected() {
@@ -1427,7 +1600,7 @@ async function selectFlashVariant() {
       }
     ],
     {
-      placeHolder: 'Select STM32 flash variant'
+      placeHolder: '选择 STM32 烧录版本'
     }
   );
 
@@ -1440,7 +1613,7 @@ async function selectFlashVariant() {
     toolsProvider.refresh();
   }
   updateStatusBarItems();
-  vscode.window.setStatusBarMessage(`STM32 Flash: variant set to ${pick.label}`, 2500);
+  vscode.window.setStatusBarMessage(`STM32 烧录：版本已设置为 ${pick.label}`, 2500);
 }
 
 async function selectDebugVariant(context) {
@@ -1449,19 +1622,19 @@ async function selectDebugVariant(context) {
     [
       {
         label: 'Debug',
-        description: 'Prefer STM32 Cortex-Debug (Debug)',
+        description: '优先使用 STM32 Cortex-Debug (Debug)',
         picked: current === 'debug',
         value: 'debug'
       },
       {
         label: 'Release',
-        description: 'Prefer STM32 Cortex-Debug (Release)',
+        description: '优先使用 STM32 Cortex-Debug (Release)',
         picked: current === 'release',
         value: 'release'
       }
     ],
     {
-      placeHolder: 'Select preferred debug variant'
+      placeHolder: '选择调试版本'
     }
   );
 
@@ -1474,7 +1647,7 @@ async function selectDebugVariant(context) {
   if (toolsProvider) {
     toolsProvider.refresh();
   }
-  vscode.window.setStatusBarMessage(`STM32 Debug: selected ${pick.label}`, 2500);
+  vscode.window.setStatusBarMessage(`STM32 调试：已选择 ${pick.label}`, 2500);
 }
 
 async function selectProbeType(context) {
@@ -1483,25 +1656,25 @@ async function selectProbeType(context) {
     [
       {
         label: 'ST-Link',
-        description: 'Debug server: OpenOCD, flash via STM32CubeProgrammer',
+        description: '调试服务器：OpenOCD；烧录：STM32CubeProgrammer',
         picked: current === 'stlink',
         value: 'stlink'
       },
       {
         label: 'J-Link',
-        description: 'Debug server: J-Link GDB Server',
+        description: '调试服务器：J-Link GDB Server',
         picked: current === 'jlink',
         value: 'jlink'
       },
       {
         label: 'DAPLink',
-        description: 'Debug/flash server: OpenOCD CMSIS-DAP',
+        description: '调试/烧录服务器：OpenOCD CMSIS-DAP',
         picked: current === 'daplink',
         value: 'daplink'
       }
     ],
     {
-      placeHolder: 'Select probe for debug and flash options'
+      placeHolder: '选择调试/烧录器'
     }
   );
 
@@ -1515,7 +1688,7 @@ async function selectProbeType(context) {
     toolsProvider.refresh();
   }
   updateStatusBarItems();
-  vscode.window.setStatusBarMessage(`STM32 Probe: selected ${pick.label}`, 2500);
+  vscode.window.setStatusBarMessage(`STM32 烧录器：已选择 ${pick.label}`, 2500);
 }
 
 async function toggleRttView(context) {
@@ -1525,7 +1698,7 @@ async function toggleRttView(context) {
   if (toolsProvider) {
     toolsProvider.refresh();
   }
-  vscode.window.setStatusBarMessage(`STM32 RTT View: ${enabled ? 'enabled' : 'disabled'}`, 2500);
+  vscode.window.setStatusBarMessage(`STM32 RTT 视图：${enabled ? '已开启' : '已关闭'}`, 2500);
 }
 
 async function toggleAutoStartRttAfterFlash() {
@@ -1535,12 +1708,12 @@ async function toggleAutoStartRttAfterFlash() {
     await cfg.update('autoStartRttAfterDaplinkFlash', enabled, vscode.ConfigurationTarget.Global);
   } catch (error) {
     await extensionContext?.globalState.update(AUTO_START_RTT_STATE_KEY, enabled);
-    vscode.window.showWarningMessage(`STM32: VS Code settings did not accept autoStartRttAfterDaplinkFlash, saved in extension state instead. ${error.message}`);
+    vscode.window.showWarningMessage(`STM32：VS Code 设置未接受 autoStartRttAfterDaplinkFlash，已改存到扩展状态中。${error.message}`);
   }
   if (toolsProvider) {
     toolsProvider.refresh();
   }
-  vscode.window.setStatusBarMessage(`STM32 RTT after DAPLink flash: ${enabled ? 'enabled' : 'disabled'}`, 2500);
+  vscode.window.setStatusBarMessage(`STM32 DAPLink 烧录后 RTT：${enabled ? '已开启' : '已关闭'}`, 2500);
 }
 
 class Stm32ToolsProvider {
@@ -1561,8 +1734,8 @@ class Stm32ToolsProvider {
     const flashVariant = variantLabel(getSelectedFlashVariant());
     const debugVariant = variantLabel(getSelectedDebugVariant());
     const probeType = probeTypeLabel(getSelectedProbeType());
-    const rttView = isRttViewEnabled() ? 'On' : 'Off';
-    const rttAfterFlash = isAutoStartRttAfterDaplinkFlashEnabled() ? 'On' : 'Off';
+    const rttView = onOffLabel(isRttViewEnabled());
+    const rttAfterFlash = onOffLabel(isAutoStartRttAfterDaplinkFlashEnabled());
     const folder = vscode.workspace.workspaceFolders?.[0];
     const { cubeProgrammerRoot, cliPath } = folder
       ? getConfiguredCliPath(folder)
@@ -1576,91 +1749,100 @@ class Stm32ToolsProvider {
     const openOcdPath = folder ? getOpenOcdPath(folder) : DEFAULT_OPENOCD_PATH;
     const daplinkInterfaceConfig = folder ? getDaplinkInterfaceConfig(folder) : DAPLINK_INTERFACE_CFG;
 
-    const flashVariantItem = new vscode.TreeItem(`Flash Variant: ${flashVariant}`, vscode.TreeItemCollapsibleState.None);
+    const flashVariantItem = new vscode.TreeItem(`烧录版本：${flashVariant}`, vscode.TreeItemCollapsibleState.None);
     flashVariantItem.command = {
       command: 'stm32FlashNoDebug.selectFlashVariant',
-      title: 'Select Flash Variant'
+      title: '选择烧录版本'
     };
     flashVariantItem.iconPath = new vscode.ThemeIcon('symbol-constant');
 
-    const debugVariantItem = new vscode.TreeItem(`Debug Variant: ${debugVariant}`, vscode.TreeItemCollapsibleState.None);
+    const debugVariantItem = new vscode.TreeItem(`调试版本：${debugVariant}`, vscode.TreeItemCollapsibleState.None);
     debugVariantItem.command = {
       command: 'stm32FlashNoDebug.selectDebugVariant',
-      title: 'Select Debug Variant'
+      title: '选择调试版本'
     };
     debugVariantItem.iconPath = new vscode.ThemeIcon('debug');
 
-    const probeTypeItem = new vscode.TreeItem(`Probe: ${probeType}`, vscode.TreeItemCollapsibleState.None);
+    const probeTypeItem = new vscode.TreeItem(`烧录器：${probeType}`, vscode.TreeItemCollapsibleState.None);
     probeTypeItem.command = {
       command: 'stm32FlashNoDebug.selectProbeType',
-      title: 'Select Probe Type'
+      title: '选择烧录器'
     };
     probeTypeItem.iconPath = new vscode.ThemeIcon('plug');
 
-    const rttViewItem = new vscode.TreeItem(`RTT View: ${rttView}`, vscode.TreeItemCollapsibleState.None);
+    const rttViewItem = new vscode.TreeItem(`RTT 视图：${rttView}`, vscode.TreeItemCollapsibleState.None);
     rttViewItem.command = {
       command: 'stm32FlashNoDebug.toggleRttView',
-      title: 'Toggle RTT View'
+      title: '开关 RTT 视图'
     };
     rttViewItem.iconPath = new vscode.ThemeIcon(isRttViewEnabled() ? 'eye' : 'eye-closed');
 
-    const rttAfterFlashItem = new vscode.TreeItem(`RTT After DAPLink Flash: ${rttAfterFlash}`, vscode.TreeItemCollapsibleState.None);
+    const rttAfterFlashItem = new vscode.TreeItem(`DAPLink 烧录后 RTT：${rttAfterFlash}`, vscode.TreeItemCollapsibleState.None);
     rttAfterFlashItem.command = {
       command: 'stm32FlashNoDebug.toggleAutoStartRttAfterFlash',
-      title: 'Toggle RTT After DAPLink Flash'
+      title: '开关 DAPLink 烧录后 RTT'
     };
-    rttAfterFlashItem.tooltip = 'When enabled, successful DAPLink/OpenOCD flashing starts the external RTT adapter.';
+    rttAfterFlashItem.tooltip = '开启后，DAPLink/OpenOCD 烧录成功会启动外部 RTT 适配器。';
     rttAfterFlashItem.iconPath = new vscode.ThemeIcon(isAutoStartRttAfterDaplinkFlashEnabled() ? 'radio-tower' : 'circle-slash');
 
-    const generateItem = new vscode.TreeItem('Generate/Update launch.json', vscode.TreeItemCollapsibleState.None);
+    const generateItem = new vscode.TreeItem('生成/更新 launch.json', vscode.TreeItemCollapsibleState.None);
     generateItem.command = {
       command: 'stm32FlashNoDebug.generateLaunchJson',
-      title: 'Generate/Update launch.json'
+      title: '生成/更新 launch.json'
     };
     generateItem.iconPath = new vscode.ThemeIcon('debug-configure');
 
-    const openItem = new vscode.TreeItem('Open launch.json', vscode.TreeItemCollapsibleState.None);
+    const openItem = new vscode.TreeItem('打开 launch.json', vscode.TreeItemCollapsibleState.None);
     openItem.command = {
       command: 'stm32FlashNoDebug.openLaunchJson',
-      title: 'Open launch.json'
+      title: '打开 launch.json'
     };
     openItem.iconPath = new vscode.ThemeIcon('go-to-file');
 
-    const pathItem = new vscode.TreeItem('Set CubeProgrammer Path', vscode.TreeItemCollapsibleState.None);
+    const cleanItem = new vscode.TreeItem('清理中间文件', vscode.TreeItemCollapsibleState.None);
+    cleanItem.description = '保留固件和调试文件';
+    cleanItem.tooltip = '删除 build 目录中的 CMake/Ninja 缓存、对象文件和依赖文件，保留 .elf、.hex、.bin、.map 等烧录和调试产物。';
+    cleanItem.command = {
+      command: 'stm32FlashNoDebug.cleanIntermediateFiles',
+      title: '清理中间文件'
+    };
+    cleanItem.iconPath = new vscode.ThemeIcon('trash');
+
+    const pathItem = new vscode.TreeItem('设置 CubeProgrammer 路径', vscode.TreeItemCollapsibleState.None);
     pathItem.description = path.basename(cubeProgrammerRoot);
-    pathItem.tooltip = `Install path: ${cubeProgrammerRoot}\nCLI: ${cliPath}`;
+    pathItem.tooltip = `安装路径：${cubeProgrammerRoot}\nCLI：${cliPath}`;
     pathItem.command = {
       command: 'stm32FlashNoDebug.configureCubeProgrammerPath',
-      title: 'Set CubeProgrammer Path'
+      title: '设置 CubeProgrammer 路径'
     };
     pathItem.iconPath = new vscode.ThemeIcon('settings-gear');
 
-    const jlinkPathItem = new vscode.TreeItem('Set J-Link Path', vscode.TreeItemCollapsibleState.None);
+    const jlinkPathItem = new vscode.TreeItem('设置 J-Link 路径', vscode.TreeItemCollapsibleState.None);
     jlinkPathItem.description = path.basename(jlinkRoot);
-    jlinkPathItem.tooltip = `Install path: ${jlinkRoot}\nGDB Server: ${gdbServerPath}\nCommander: ${commanderPath}`;
+    jlinkPathItem.tooltip = `安装路径：${jlinkRoot}\nGDB Server：${gdbServerPath}\nCommander：${commanderPath}`;
     jlinkPathItem.command = {
       command: 'stm32FlashNoDebug.configureJlinkPath',
-      title: 'Set J-Link Path'
+      title: '设置 J-Link 路径'
     };
     jlinkPathItem.iconPath = new vscode.ThemeIcon('settings-gear');
 
-    const jlinkDeviceItem = new vscode.TreeItem(`J-Link Device: ${jlinkDevice || 'Unset'}`, vscode.TreeItemCollapsibleState.None);
+    const jlinkDeviceItem = new vscode.TreeItem(`J-Link 芯片：${jlinkDevice || '未设置'}`, vscode.TreeItemCollapsibleState.None);
     jlinkDeviceItem.command = {
       command: 'stm32FlashNoDebug.configureJlinkDevice',
-      title: 'Set J-Link Device'
+      title: '设置 J-Link 芯片型号'
     };
     jlinkDeviceItem.iconPath = new vscode.ThemeIcon('chip');
 
     const openOcdItem = new vscode.TreeItem('DAPLink OpenOCD', vscode.TreeItemCollapsibleState.None);
     openOcdItem.description = openOcdPath;
-    openOcdItem.tooltip = `OpenOCD: ${openOcdPath}\nInterface: ${daplinkInterfaceConfig}`;
+    openOcdItem.tooltip = `OpenOCD：${openOcdPath}\n接口配置：${daplinkInterfaceConfig}`;
     openOcdItem.command = {
       command: 'stm32FlashNoDebug.configureOpenOcdPath',
-      title: 'Set OpenOCD Path'
+      title: '设置 OpenOCD 路径'
     };
     openOcdItem.iconPath = new vscode.ThemeIcon('settings-gear');
 
-    return [flashVariantItem, debugVariantItem, probeTypeItem, rttViewItem, rttAfterFlashItem, generateItem, openItem, pathItem, jlinkPathItem, jlinkDeviceItem, openOcdItem];
+    return [flashVariantItem, debugVariantItem, probeTypeItem, rttViewItem, rttAfterFlashItem, generateItem, openItem, cleanItem, pathItem, jlinkPathItem, jlinkDeviceItem, openOcdItem];
   }
 }
 
@@ -1678,6 +1860,7 @@ function activate(context) {
   const disposableToggleAutoStartRtt = vscode.commands.registerCommand('stm32FlashNoDebug.toggleAutoStartRttAfterFlash', toggleAutoStartRttAfterFlash);
   const disposableGenerateLaunch = vscode.commands.registerCommand('stm32FlashNoDebug.generateLaunchJson', () => ensureCortexLaunchForWorkspace(context, { silent: false }));
   const disposableOpenLaunch = vscode.commands.registerCommand('stm32FlashNoDebug.openLaunchJson', openWorkspaceLaunchJson);
+  const disposableCleanIntermediateFiles = vscode.commands.registerCommand('stm32FlashNoDebug.cleanIntermediateFiles', cleanIntermediateFiles);
   const disposableConfigureCube = vscode.commands.registerCommand('stm32FlashNoDebug.configureCubeProgrammerPath', configureCubeProgrammerPath);
   const disposableConfigureOpenOcd = vscode.commands.registerCommand('stm32FlashNoDebug.configureOpenOcdPath', configureOpenOcdPath);
   const disposableConfigureJlink = vscode.commands.registerCommand('stm32FlashNoDebug.configureJlinkPath', configureJlinkPath);
@@ -1695,6 +1878,7 @@ function activate(context) {
     disposableToggleAutoStartRtt,
     disposableGenerateLaunch,
     disposableOpenLaunch,
+    disposableCleanIntermediateFiles,
     disposableConfigureCube,
     disposableConfigureOpenOcd,
     disposableConfigureJlink,
@@ -1734,7 +1918,7 @@ function activate(context) {
   context.subscriptions.push(configWatcher);
 
   updateStatusBarItems();
-  vscode.window.setStatusBarMessage('STM32 Flash No Debug: status bar controls ready', 2500);
+  vscode.window.setStatusBarMessage('STM32 烧录调试工具：状态栏控制已就绪', 2500);
 
   const cfg = vscode.workspace.getConfiguration(EXTENSION_ID);
   if (cfg.get('autoGenerateLaunchOnStartup', false)) {

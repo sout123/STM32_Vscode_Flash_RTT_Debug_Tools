@@ -1,8 +1,8 @@
 {
   "name": "stm32-flash-no-debug",
-  "displayName": "STM32 Flash No Debug",
-  "description": "Flash STM32 firmware and auto-generate Cortex-Debug launch configs from .ioc in VS Code.",
-  "version": "0.0.15",
+  "displayName": "STM32 烧录调试工具",
+  "description": "在 VS Code 中烧录 STM32 固件，并根据 .ioc 自动生成 Cortex-Debug 调试配置。",
+  "version": "0.0.17",
   "publisher": "local",
   "license": "MIT",
   "engines": {
@@ -26,6 +26,7 @@
     "onCommand:stm32FlashNoDebug.selectVariant",
     "onCommand:stm32FlashNoDebug.generateLaunchJson",
     "onCommand:stm32FlashNoDebug.openLaunchJson",
+    "onCommand:stm32FlashNoDebug.cleanIntermediateFiles",
     "onCommand:stm32FlashNoDebug.configureCubeProgrammerPath",
     "onCommand:stm32FlashNoDebug.configureOpenOcdPath",
     "onCommand:stm32FlashNoDebug.configureJlinkPath",
@@ -37,77 +38,82 @@
       {
         "command": "stm32FlashNoDebug.flashDebug",
         "category": "STM32",
-        "title": "STM32: Flash (Debug)"
+        "title": "STM32: 烧录 Debug"
       },
       {
         "command": "stm32FlashNoDebug.flashRelease",
         "category": "STM32",
-        "title": "STM32: Flash (Release)"
+        "title": "STM32: 烧录 Release"
       },
       {
         "command": "stm32FlashNoDebug.flashSelected",
         "category": "STM32",
-        "title": "STM32: Flash (Selected Variant)"
+        "title": "STM32: 烧录当前版本"
       },
       {
         "command": "stm32FlashNoDebug.selectFlashVariant",
         "category": "STM32",
-        "title": "STM32: Select Flash Variant"
+        "title": "STM32: 选择烧录版本"
       },
       {
         "command": "stm32FlashNoDebug.selectDebugVariant",
         "category": "STM32",
-        "title": "STM32: Select Preferred Debug Variant"
+        "title": "STM32: 选择调试版本"
       },
       {
         "command": "stm32FlashNoDebug.selectProbeType",
         "category": "STM32",
-        "title": "STM32: Select Probe Type"
+        "title": "STM32: 选择烧录/调试器"
       },
       {
         "command": "stm32FlashNoDebug.toggleRttView",
         "category": "STM32",
-        "title": "STM32: Toggle RTT View"
+        "title": "STM32: 开关 RTT 视图"
       },
       {
         "command": "stm32FlashNoDebug.toggleAutoStartRttAfterFlash",
         "category": "STM32",
-        "title": "STM32: Toggle RTT After DAPLink Flash"
+        "title": "STM32: 开关 DAPLink 烧录后 RTT"
       },
       {
         "command": "stm32FlashNoDebug.selectVariant",
         "category": "STM32",
-        "title": "STM32: Select Flash Variant (Legacy)"
+        "title": "STM32: 选择烧录版本（旧命令）"
       },
       {
         "command": "stm32FlashNoDebug.generateLaunchJson",
         "category": "STM32",
-        "title": "STM32: Generate/Update Cortex launch.json"
+        "title": "STM32: 生成/更新 Cortex launch.json"
       },
       {
         "command": "stm32FlashNoDebug.openLaunchJson",
         "category": "STM32",
-        "title": "STM32: Open launch.json"
+        "title": "STM32: 打开 launch.json"
+      },
+      {
+        "command": "stm32FlashNoDebug.cleanIntermediateFiles",
+        "category": "STM32",
+        "title": "STM32: 清理中间文件"
       },
       {
         "command": "stm32FlashNoDebug.configureCubeProgrammerPath",
         "category": "STM32",
-        "title": "STM32: Set STM32CubeProgrammer Path"
+        "title": "STM32: 设置 STM32CubeProgrammer 路径"
       },
       {
         "command": "stm32FlashNoDebug.configureOpenOcdPath",
         "category": "STM32",
-        "title": "STM32: Set OpenOCD Path"
+        "title": "STM32: 设置 OpenOCD 路径"
       },
       {
         "command": "stm32FlashNoDebug.configureJlinkPath",
         "category": "STM32",
-        "title": "STM32: Set SEGGER J-Link Path"
+        "title": "STM32: 设置 SEGGER J-Link 路径"
       },
       {
         "command": "stm32FlashNoDebug.configureJlinkDevice",
         "category": "STM32",
-        "title": "STM32: Set J-Link Device"
+        "title": "STM32: 设置 J-Link 芯片型号"
       }
     ],
     "viewsContainers": {
@@ -123,7 +129,7 @@
       "stm32FlashNoDebug": [
         {
           "id": "stm32FlashNoDebugView",
-          "name": "STM32 Tools"
+          "name": "STM32 工具"
         }
       ]
     },
@@ -134,70 +140,70 @@
           "type": "string",
           "default": "C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe",
           "scope": "application",
-          "description": "Full path to STM32_Programmer_CLI.exe. This is synchronized from stm32FlashNoDebug.cubeProgrammerPath for compatibility; flashing derives the CLI path from the install directory."
+          "description": "STM32_Programmer_CLI.exe 的完整路径。为兼容旧配置保留；实际烧录会从 stm32FlashNoDebug.cubeProgrammerPath 自动推导 CLI 路径。"
         },
         "stm32FlashNoDebug.cubeProgrammerPath": {
           "type": "string",
           "default": "C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer",
           "scope": "application",
-          "description": "Global STM32CubeProgrammer installation directory. Used to resolve SVD files and derive bin\\STM32_Programmer_CLI.exe across all workspaces."
+          "description": "全局 STM32CubeProgrammer 安装目录。用于在所有工作区中解析 SVD 文件并推导 bin\\STM32_Programmer_CLI.exe。"
         },
         "stm32FlashNoDebug.jlinkPath": {
           "type": "string",
           "default": "C:\\Program Files\\SEGGER\\JLink",
           "scope": "application",
-          "description": "Global SEGGER J-Link installation directory. Used to resolve JLinkGDBServerCL.exe for debugging and JLink.exe for flashing across all workspaces."
+          "description": "全局 SEGGER J-Link 安装目录。用于在所有工作区中解析调试用 JLinkGDBServerCL.exe 和烧录用 JLink.exe。"
         },
         "stm32FlashNoDebug.jlinkDevice": {
           "type": "string",
           "default": "",
-          "description": "J-Link device name used for J-Link debugging and flashing. Leave empty to infer from .ioc, for example STM32F407VGT6 becomes STM32F407VG."
+          "description": "J-Link 调试和烧录使用的芯片型号。留空时从 .ioc 自动推导，例如 STM32F407VGT6 会转换为 STM32F407VG。"
         },
         "stm32FlashNoDebug.openOcdPath": {
           "type": "string",
           "default": "openocd",
           "scope": "application",
-          "description": "Global path or command name for openocd. Used by DAPLink/CMSIS-DAP debug and flash flows across all workspaces."
+          "description": "全局 openocd 命令名或完整路径。用于所有工作区中的 DAPLink/CMSIS-DAP 调试和烧录。"
         },
         "stm32FlashNoDebug.daplinkInterfaceConfig": {
           "type": "string",
           "default": "interface/cmsis-dap.cfg",
-          "description": "OpenOCD interface config used for DAPLink/CMSIS-DAP debug and flash flows."
+          "description": "DAPLink/CMSIS-DAP 调试和烧录使用的 OpenOCD 接口配置文件。"
         },
         "stm32FlashNoDebug.firmwarePath": {
           "type": "string",
           "default": "",
-          "description": "Firmware file path. Supports variables: ${workspaceFolder}, ${workspaceFolderBasename}. Leave empty to auto-detect."
+          "description": "固件文件路径。支持变量：${workspaceFolder}、${workspaceFolderBasename}。留空时自动检测。"
         },
         "stm32FlashNoDebug.connectArgs": {
           "type": "string",
           "default": "port=SWD",
-          "description": "Argument passed to '-c', for example: port=SWD sn=55FF...."
+          "description": "传给 STM32CubeProgrammer '-c' 的参数，例如：port=SWD sn=55FF...."
         },
         "stm32FlashNoDebug.extraArgs": {
           "type": "string",
           "default": "-v -rst",
-          "description": "Extra CLI args appended after write options."
+          "description": "追加在写入参数之后的额外 CLI 参数。"
         },
         "stm32FlashNoDebug.codePage": {
           "type": "string",
           "default": "437",
-          "description": "Code page set by 'chcp' before flashing, e.g. 437 for proper progress bar on many setups."
+          "description": "烧录前通过 chcp 设置的代码页，例如 437 可在很多环境中正常显示进度条。"
         },
         "stm32FlashNoDebug.binAddress": {
           "type": "string",
           "default": "0x08000000",
-          "description": "Download address used when firmware is a .bin file."
+          "description": ".bin 固件使用的下载地址。"
         },
         "stm32FlashNoDebug.preferHex": {
           "type": "boolean",
           "default": false,
-          "description": "When auto-detecting, prefer .hex over .elf/.bin."
+          "description": "自动检测固件时，优先选择 .hex 而不是 .elf/.bin。"
         },
         "stm32FlashNoDebug.autoGenerateLaunchOnStartup": {
           "type": "boolean",
           "default": false,
-          "description": "Automatically generate/update managed Cortex-Debug launch configurations when the extension starts."
+          "description": "扩展启动时自动生成/更新托管的 Cortex-Debug launch 配置。"
         },
         "stm32FlashNoDebug.flashVariant": {
           "type": "string",
@@ -206,7 +212,7 @@
             "debug",
             "release"
           ],
-          "description": "Default variant used by the status bar flash button."
+          "description": "状态栏烧录按钮默认使用的构建版本。"
         },
         "stm32FlashNoDebug.debugVariant": {
           "type": "string",
@@ -215,7 +221,7 @@
             "debug",
             "release"
           ],
-          "description": "Preferred variant for generated Cortex-Debug configuration ordering."
+          "description": "生成 Cortex-Debug 配置时使用的调试构建版本。"
         },
         "stm32FlashNoDebug.probeType": {
           "type": "string",
@@ -226,41 +232,47 @@
             "daplink"
           ],
           "enumDescriptions": [
-            "Use ST-Link with OpenOCD as the Cortex-Debug server.",
-            "Use J-Link GDB Server as the Cortex-Debug server.",
-            "Use DAPLink/CMSIS-DAP with OpenOCD as the Cortex-Debug server."
+            "使用 ST-Link，并以 OpenOCD 作为 Cortex-Debug 调试服务器。",
+            "使用 J-Link GDB Server 作为 Cortex-Debug 调试服务器。",
+            "使用 DAPLink/CMSIS-DAP，并以 OpenOCD 作为 Cortex-Debug 调试服务器。"
           ],
-          "description": "Probe/debug server used by generated Cortex-Debug launch configurations."
+          "description": "生成 Cortex-Debug launch 配置时使用的烧录器/调试服务器类型。"
         },
         "stm32FlashNoDebug.enableRttView": {
           "type": "boolean",
           "default": false,
-          "description": "Add Cortex-Debug rttConfig to generated launch configurations to open the RTT console view."
+          "description": "在生成的 launch 配置中添加 Cortex-Debug rttConfig，用于打开 RTT 控制台视图。"
         },
         "stm32FlashNoDebug.autoStartRttAfterDaplinkFlash": {
           "type": "boolean",
           "default": false,
-          "description": "After a successful DAPLink/OpenOCD flash, automatically start the external RTT TCP adapter. Keep the RTT Hub running separately."
+          "description": "DAPLink/OpenOCD 烧录成功后，自动启动外部 RTT TCP 适配器。RTT Hub 需单独保持运行。"
         },
         "stm32FlashNoDebug.rttBridgeScript": {
           "type": "string",
           "default": "",
-          "description": "Path to RTT_To_TCP start_bridge.py, or the RTT_To_TCP directory containing start_bridge.py. Used to start the RTT adapter after DAPLink flashing. Supports ${workspaceFolder}."
+          "description": "RTT_To_TCP/start_bridge.py 路径，或包含 start_bridge.py 的 RTT_To_TCP 目录。用于 DAPLink 烧录后启动 RTT 适配器。支持 ${workspaceFolder}。"
         },
         "stm32FlashNoDebug.rttAdapterPort": {
           "type": "number",
           "default": 51001,
-          "description": "Internal RTT adapter port used by the persistent RTT TCP Hub."
+          "description": "持久运行的 RTT TCP Hub 使用的内部 RTT 适配器端口。"
         },
         "stm32FlashNoDebug.rttPyocdTarget": {
           "type": "string",
           "default": "",
-          "description": "pyOCD target passed to the DAPLink RTT adapter. Leave empty to infer from .ioc when possible."
+          "description": "传给 DAPLink RTT 适配器的 pyOCD target。留空时尽量从 .ioc 自动推导。"
         },
         "stm32FlashNoDebug.rttPyocdFrequency": {
           "type": "string",
-          "default": "4000000",
-          "description": "SWD frequency passed to the DAPLink RTT adapter."
+          "default": "1000000",
+          "description": "传给 DAPLink RTT 适配器的 SWD 频率。"
+        },
+        "stm32FlashNoDebug.rttRestartDelayMs": {
+          "type": "number",
+          "default": 1500,
+          "minimum": 0,
+          "description": "DAPLink/OpenOCD 烧录成功后，重启 RTT 适配器前的延时。如果 pyOCD 报 SWD/JTAG No ACK，可增大此值。"
         },
         "stm32FlashNoDebug.rttPyocdConnect": {
           "type": "string",
@@ -271,12 +283,12 @@
             "under-reset",
             "attach"
           ],
-          "description": "pyOCD connect mode passed to the DAPLink RTT adapter."
+          "description": "传给 DAPLink RTT 适配器的 pyOCD 连接模式。"
         },
         "stm32FlashNoDebug.rttAdapterExtraArgs": {
           "type": "string",
           "default": "",
-          "description": "Extra command-line arguments appended when starting the RTT adapter, for example --rtt-address 0x20000000 --rtt-size 0x20000."
+          "description": "启动 RTT 适配器时追加的额外命令行参数，例如 --rtt-address 0x20000000 --rtt-size 0x20000。"
         },
         "stm32FlashNoDebug.selectedVariant": {
           "type": "string",
@@ -285,8 +297,8 @@
             "debug",
             "release"
           ],
-          "description": "Legacy setting key. Kept for backward compatibility; use stm32FlashNoDebug.flashVariant.",
-          "deprecationMessage": "Use stm32FlashNoDebug.flashVariant instead."
+          "description": "旧版设置键。为兼容保留；请改用 stm32FlashNoDebug.flashVariant。",
+          "deprecationMessage": "请改用 stm32FlashNoDebug.flashVariant。"
         }
       }
     }
